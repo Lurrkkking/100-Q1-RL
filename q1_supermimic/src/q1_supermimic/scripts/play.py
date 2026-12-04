@@ -1,4 +1,4 @@
-"""Playback trained Q1 SuperMimic policy (offscreen MP4 video or Viser web viewer)."""
+"""Playback trained Q1 SuperMimic (+ Fleet V1 Encoder) policy (MP4 video or Viser viewer)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -12,6 +12,7 @@ import torch
 import tyro
 from tensordict import TensorDict
 
+from q1_supermimic.env.q1_dr import Q1DRCfg
 from q1_supermimic.env.q1_velocity_env import Q1VelocityEnv, Q1VelocityEnvCfg
 from q1_supermimic.scripts.evaluate import load_models_for_eval
 
@@ -21,6 +22,7 @@ class PlayCliCfg:
     checkpoint: str
     mode: Literal["video", "viser"] = "video"
     output_video: str = "/root/autodl-tmp/supermimic_ws/env_runtime/runs/q1_play.mp4"
+    dr_preset: str | None = None
     vx: float = 0.6
     vy: float = 0.0
     wz: float = 0.0
@@ -31,8 +33,10 @@ class PlayCliCfg:
 @torch.no_grad()
 def main() -> None:
     cli = tyro.cli(PlayCliCfg)
-    actor, _, _, base_cfg, hist_len, _, _ = load_models_for_eval(Path(cli.checkpoint), cli.device)
+    actor, _, _, base_cfg, hist_len, _, _, history_encoder = load_models_for_eval(Path(cli.checkpoint), cli.device)
     actor.eval()
+    if history_encoder is not None:
+        history_encoder.eval()
 
     env_cfg = Q1VelocityEnvCfg(
         num_envs=1,
@@ -45,6 +49,7 @@ def main() -> None:
         action_bound=base_cfg.action_bound,
         init_pos_z=base_cfg.init_pos_z,
         reward=base_cfg.reward,
+        dr=Q1DRCfg(enabled=False, eval_preset=cli.dr_preset),
     )
     env = Q1VelocityEnv(env_cfg, device=cli.device)
     cmd = torch.tensor([[cli.vx, cli.vy, cli.wz]], device=cli.device)
@@ -52,24 +57,51 @@ def main() -> None:
     obs = env.reset()
     hist = obs["actor"].unsqueeze(1).repeat(1, hist_len, 1)
 
+    use_enc = history_encoder is not None
+    enc_len = history_encoder.history_length if history_encoder is not None else 64
+    ctx_interval = max(1, history_encoder.cfg.context_update_interval_steps) if history_encoder is not None else 24
+    enc_hist = None
+    enc_mask = None
+    z_dyn = None
+    if use_enc and history_encoder is not None:
+        f0 = torch.cat([obs["actor"], obs["motor_torque"], obs["imu_accel"]], dim=-1)
+        enc_hist = f0.unsqueeze(1).repeat(1, enc_len, 1)
+        enc_mask = torch.zeros((1, enc_len), dtype=torch.bool, device=cli.device)
+        enc_mask[:, -1] = True
+        z_dyn = torch.zeros((1, history_encoder.output_dim), device=cli.device)
+
     steps = int(round(cli.duration_s / env.step_dt))
     if cli.mode == "video":
         renderer = mujoco.Renderer(env.sim.mj_model, height=480, width=640)
         mj_data = mujoco.MjData(env.sim.mj_model)
         frames: list[np.ndarray] = []
         for s in range(steps):
-            td = TensorDict(
-                {"history": hist, "command": cmd, "phase_clock": obs["phase_clock"]},
-                batch_size=[1],
-                device=cli.device,
-            )
-            act = actor(td)
+            if use_enc and history_encoder is not None and enc_hist is not None and enc_mask is not None:
+                if s % ctx_interval == 0:
+                    z_dyn = history_encoder(enc_hist, enc_mask)
+            td_f: dict[str, torch.Tensor] = {"history": hist, "command": cmd}
+            if actor.phase_dim > 0:
+                td_f["phase_clock"] = obs["phase_clock"]
+            if actor.context_dim > 0 and z_dyn is not None:
+                td_f["context"] = z_dyn
+            act = actor(TensorDict(td_f, batch_size=[1], device=cli.device))
             obs, _, term, trunc, _ = env.step(act)
+            done_b = (term | trunc).bool()
             if hist_len > 1:
                 shifted = torch.cat([hist[:, 1:], obs["actor"].unsqueeze(1)], dim=1)
-                hist = torch.where((term | trunc).view(-1, 1, 1), obs["actor"].unsqueeze(1), shifted)
+                hist = torch.where(done_b.view(-1, 1, 1), obs["actor"].unsqueeze(1), shifted)
             else:
                 hist = obs["actor"].unsqueeze(1)
+            if use_enc and enc_hist is not None and enc_mask is not None:
+                fn = torch.cat([obs["actor"], obs["motor_torque"], obs["imu_accel"]], dim=-1)
+                enc_hist = torch.where(done_b.view(-1, 1, 1), fn.unsqueeze(1), torch.cat([enc_hist[:, 1:], fn.unsqueeze(1)], dim=1))
+                reset_m = torch.zeros_like(enc_mask)
+                reset_m[:, -1] = True
+                enc_mask = torch.where(
+                    done_b.unsqueeze(-1),
+                    reset_m,
+                    torch.cat([enc_mask[:, 1:], torch.ones((1, 1), dtype=torch.bool, device=cli.device)], dim=1),
+                )
             if s % 2 == 0:
                 mj_data.qpos[:] = env.sim.data.qpos[0].cpu().numpy()
                 mj_data.qvel[:] = env.sim.data.qvel[0].cpu().numpy()
@@ -80,7 +112,7 @@ def main() -> None:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         media.write_video(str(out_p), frames, fps=25)
         renderer.close()
-        print(f"[OK] Saved rollout video to {out_p} ({len(frames)} frames @ 25fps)")
+        print(f"[OK] Saved rollout video to {out_p} ({len(frames)} frames @ 25fps, dr={cli.dr_preset or 'nominal'})")
     else:
         import time
         import viser
@@ -93,24 +125,40 @@ def main() -> None:
         s_vy = server.gui.add_slider("vy (m/s)", -0.4, 0.4, 0.05, cli.vy)
         s_wz = server.gui.add_slider("wz (rad/s)", -0.8, 0.8, 0.05, cli.wz)
         print("[INFO] Viser viewer running; Ctrl-C to stop.")
+        s = 0
         while True:
             cmd[0, 0], cmd[0, 1], cmd[0, 2] = s_vx.value, s_vy.value, s_wz.value
             env.set_fixed_commands(cmd)
-            td = TensorDict(
-                {"history": hist, "command": cmd, "phase_clock": obs["phase_clock"]},
-                batch_size=[1],
-                device=cli.device,
-            )
-            act = actor(td)
+            if use_enc and history_encoder is not None and enc_hist is not None and enc_mask is not None:
+                if s % ctx_interval == 0:
+                    z_dyn = history_encoder(enc_hist, enc_mask)
+            td_f = {"history": hist, "command": cmd}
+            if actor.phase_dim > 0:
+                td_f["phase_clock"] = obs["phase_clock"]
+            if actor.context_dim > 0 and z_dyn is not None:
+                td_f["context"] = z_dyn
+            act = actor(TensorDict(td_f, batch_size=[1], device=cli.device))
             obs, _, term, trunc, _ = env.step(act)
+            done_b = (term | trunc).bool()
             if hist_len > 1:
                 shifted = torch.cat([hist[:, 1:], obs["actor"].unsqueeze(1)], dim=1)
-                hist = torch.where((term | trunc).view(-1, 1, 1), obs["actor"].unsqueeze(1), shifted)
+                hist = torch.where(done_b.view(-1, 1, 1), obs["actor"].unsqueeze(1), shifted)
             else:
                 hist = obs["actor"].unsqueeze(1)
+            if use_enc and enc_hist is not None and enc_mask is not None:
+                fn = torch.cat([obs["actor"], obs["motor_torque"], obs["imu_accel"]], dim=-1)
+                enc_hist = torch.where(done_b.view(-1, 1, 1), fn.unsqueeze(1), torch.cat([enc_hist[:, 1:], fn.unsqueeze(1)], dim=1))
+                reset_m = torch.zeros_like(enc_mask)
+                reset_m[:, -1] = True
+                enc_mask = torch.where(
+                    done_b.unsqueeze(-1),
+                    reset_m,
+                    torch.cat([enc_mask[:, 1:], torch.ones((1, 1), dtype=torch.bool, device=cli.device)], dim=1),
+                )
             mj_data.qpos[:] = env.sim.data.qpos[0].cpu().numpy()
             mujoco.mj_forward(env.sim.mj_model, mj_data)
             scene.update(mj_data)
+            s += 1
             time.sleep(env.step_dt)
 
 

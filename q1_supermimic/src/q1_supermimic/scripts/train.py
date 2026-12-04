@@ -32,6 +32,7 @@ def main() -> None:
             context_provider=r.context_provider,
             env_cfg=r.cfg.env,
             history_length=r.cfg.history_length,
+            history_encoder=r.history_encoder,
             amp_module=r.amp_module,
             device=r.device,
             envs_per_regime=4,

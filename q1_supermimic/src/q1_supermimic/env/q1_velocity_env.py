@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+import mujoco
 import torch
 from mjlab.entity import Entity
 from mjlab.scene import Scene, SceneCfg
@@ -28,6 +29,7 @@ from q1_supermimic.assets.q1_asset import (
     Q1_INIT_POS_Z,
     get_q1_entity_cfg,
 )
+from q1_supermimic.env.q1_dr import Q1DRCfg, Q1DomainRandomizer
 from q1_supermimic.env.task_reward import (
     Q1_POSTURE_WEIGHTS,
     Q1TaskRewardCfg,
@@ -76,10 +78,11 @@ class Q1VelocityEnvCfg:
     # MuJoCo Warp solver sizing
     nconmax: int = 48
     njmax: int = 200
-    solver_iterations: int = 10
+    solver_iterations: int = 12
     ls_iterations: int = 30
 
     reward: Q1TaskRewardCfg = field(default_factory=Q1TaskRewardCfg)
+    dr: Q1DRCfg = field(default_factory=Q1DRCfg)
 
     @property
     def step_dt(self) -> float:
@@ -183,16 +186,32 @@ class Q1VelocityEnv:
         self.action_scale = torch.full((1, self.num_actions), cfg.action_scale, dtype=torch.float32, device=device)
         self.action_offset = self.default_joint_pos.unsqueeze(0).clone()
 
+        # Resolve MuJoCo accelerometer sensor slice (specific force in pelvis IMU site frame)
+        acc_sid = mujoco.mj_name2id(self.sim.mj_model, mujoco.mjtObj.mjOBJ_SENSOR, "robot/imu_lin_acc")
+        if acc_sid < 0:
+            acc_sid = mujoco.mj_name2id(self.sim.mj_model, mujoco.mjtObj.mjOBJ_SENSOR, "imu_lin_acc")
+        if acc_sid < 0:
+            raise RuntimeError("Missing MuJoCo sensor 'imu_lin_acc' on Q1 model")
+        self._imu_acc_adr = int(self.sim.mj_model.sensor_adr[acc_sid])
+
+        # Optional physically consistent Moderate DR (fixed per env or per episode)
+        self.dr: Q1DomainRandomizer | None = None
+        if cfg.dr.enabled or cfg.dr.eval_preset is not None:
+            self.dr = Q1DomainRandomizer(self.sim, self.robot, cfg.dr, device=device)
+            self.dr.apply()
+
         # Runtime state buffers
         self.commands = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=device)
         self.gait_phase = torch.zeros(self.num_envs, dtype=torch.float32, device=device)
         self.last_action = torch.zeros((self.num_envs, self.num_actions), dtype=torch.float32, device=device)
         self.episode_length_buf = torch.zeros(self.num_envs, dtype=torch.long, device=device)
+        self.episode_id = torch.zeros(self.num_envs, dtype=torch.int32, device=device)
+        self.robot_id = torch.arange(self.num_envs, dtype=torch.int32, device=device)
         self.cmd_timer = torch.zeros(self.num_envs, dtype=torch.long, device=device)
         self._cmd_resample_steps = max(1, int(round(cfg.cmd_resample_interval_s / self.step_dt)))
         self._fixed_commands: torch.Tensor | None = None
 
-        # Telemetry buffers from last step
+        # Telemetry & deployable sensor buffers from last control interval (200 -> 50 Hz mean)
         self.last_reward_terms: dict[str, torch.Tensor] = {}
         self.last_applied_torque = torch.zeros((self.num_envs, self.num_actions), dtype=torch.float32, device=device)
 
@@ -278,13 +297,18 @@ class Q1VelocityEnv:
             w_body0 = torch.stack([torch.zeros_like(wz0), torch.zeros_like(wz0), wz0], dim=-1)
             root_state[:, 7:10] = quat_apply(root_state[:, 3:7], v_body0)
             root_state[:, 10:13] = quat_apply(root_state[:, 3:7], w_body0)
+        if self.dr is not None and self.cfg.dr.randomize_on_reset:
+            self.dr.apply(env_ids)
+
         self.robot.write_root_state_to_sim(root_state, env_ids=env_ids)
         self.robot.write_joint_state_to_sim(q, qd, env_ids=env_ids)
         self.sim.forward()
         self.scene.update(0.0)
 
         self.last_action[env_ids] = 0.0
+        self.last_applied_torque[env_ids] = 0.0
         self.episode_length_buf[env_ids] = 0
+        self.episode_id[env_ids] += 1
         if self._fixed_commands is None:
             self.gait_phase[env_ids] = torch.rand(n, device=self.device)
         else:
@@ -325,11 +349,20 @@ class Q1VelocityEnv:
             dim=-1,
         )
 
+    def get_imu_accel(self) -> torch.Tensor:
+        """Return MuJoCo accelerometer specific force ``(num_envs, 3)`` at ``imu_in_pelvis``."""
+        return self.sim.data.sensordata[:, self._imu_acc_adr : self._imu_acc_adr + 3].clone()
+
     def get_observations(self) -> dict[str, torch.Tensor]:
         return {
             "full_state": self.get_full_state(),
             "actor": self.get_actor_proprio(),
+            "motor_torque": self.last_applied_torque.clone(),
+            "imu_accel": self.get_imu_accel(),
             "command": self.commands.clone(),
+            "timestamp": self.episode_length_buf.float() * self.step_dt,
+            "episode_id": self.episode_id.clone(),
+            "robot_id": self.robot_id.clone(),
             "gait_phase": self.gait_phase.clone(),
             "phase_clock": compute_phase_clock(self.gait_phase, self.commands),
         }
@@ -349,18 +382,23 @@ class Q1VelocityEnv:
 
         q_target = self.default_joint_pos.unsqueeze(0) + self.cfg.action_scale * actions
         max_tau = torch.zeros_like(actions)
+        tau_sum = torch.zeros_like(actions)
         for _ in range(self.cfg.decimation):
             self.robot.set_joint_position_target(q_target)
             self.scene.write_data_to_sim()
             self.sim.step()
             self.scene.update(self.cfg.physics_dt)
-            max_tau = torch.maximum(max_tau, self.robot.data.actuator_force.abs())
+            cur_tau = self.robot.data.actuator_force
+            tau_sum = tau_sum + cur_tau
+            max_tau = torch.maximum(max_tau, cur_tau.abs())
 
-        self.last_applied_torque = self.robot.data.actuator_force.clone()
+        # Actual actuator-applied torque aggregated from 200 Hz substeps to 50 Hz via mean
+        self.last_applied_torque = tau_sum / float(self.cfg.decimation)
         self.last_action = actions.clone()
         self.episode_length_buf += 1
         self.cmd_timer += 1
-        self.gait_phase = (self.gait_phase + self.cfg.reward.gait_freq * self.step_dt) % 1.0
+        if self.cfg.reward.use_gait_phase_reward:
+            self.gait_phase = (self.gait_phase + self.cfg.reward.gait_freq * self.step_dt) % 1.0
         post_gait_phase = self.gait_phase.clone()
 
         # Post-step state BEFORE reset (exact match with TaskWorldModelEnv.step!)
@@ -381,7 +419,7 @@ class Q1VelocityEnv:
             posture_weights=self.posture_weights,
             cfg=self.cfg.reward,
             dt=self.step_dt,
-            gait_phase=post_gait_phase,
+            gait_phase=post_gait_phase if self.cfg.reward.use_gait_phase_reward else None,
         )
         self.last_reward_terms = reward_terms
 

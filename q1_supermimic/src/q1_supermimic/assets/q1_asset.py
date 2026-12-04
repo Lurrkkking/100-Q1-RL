@@ -174,6 +174,12 @@ def build_q1_mjspec(
         objtype=mujoco.mjtObj.mjOBJ_SITE,
         objname=imu_site.name,
     )
+    spec.add_sensor(
+        name="imu_lin_acc",
+        type=mujoco.mjtSensor.mjSENS_ACCELEROMETER,
+        objtype=mujoco.mjtObj.mjOBJ_SITE,
+        objname=imu_site.name,
+    )
 
     # Deterministically name collision geoms (and separate visual geoms when included)
     per_body_coll: dict[str, int] = {}

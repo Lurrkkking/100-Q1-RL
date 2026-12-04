@@ -1,19 +1,18 @@
-"""Independent mjlab evaluation & open-loop WM audit for Q1 SuperMimic policies.
+"""Independent mjlab evaluation & open-loop WM audit for Q1 SuperMimic (+ Fleet V1 Encoder).
 
-Evaluates:
-- 5 velocity command regimes: stand, forward, backward, lateral, turn.
-- Velocity tracking RMSE (vx, vy, wz), survival time, fall rate.
-- Action rate, joint-limit saturation rate, torque saturation rate.
-- Actual real-env task reward rate & optional AMP reward rate vs imagined reward rate (model exploitation check).
-- WM 1-step, 8-step (0.16 s), and 16-step (0.32 s) open-loop prediction RMSE per channel.
-- Optional offscreen MP4 rollout video using Q1 CAD visual meshes.
+Supports:
+- 7 velocity regimes (stand, forward, backward, lateral_l/r, turn_l/r) + optional dynamic cmd switch.
+- Deterministic DR eval presets (nominal, friction_low/high, torso/arm/leg payload, heldout_*).
+- Sample-and-hold 24-step History Context Encoder inference (with Correct / Zero / Shuffled modes).
+- WM 1 / 8 / 16 / 24-step open-loop prediction RMSE per channel + imagined-vs-real reward gap.
+- Optional offscreen MP4 rollout video.
 """
 from __future__ import annotations
 
 import json
-import math
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import mediapy as media
 import mujoco
@@ -25,14 +24,17 @@ from supermimic.utils.gencoord_helpers import compute_gencoord_state, decompose_
 from tensordict import TensorDict
 
 from q1_supermimic.algo.context_provider import NominalConstantContextProvider
+from q1_supermimic.algo.history_encoder import HistoryContextEncoder, HistoryEncoderCfg
 from q1_supermimic.algo.q1_models import Q1TaskActor
 from q1_supermimic.amp.amp_features import extract_q1_amp_features_from_full_state
 from q1_supermimic.amp.amp_module import AMPConfig, AMPModule
+from q1_supermimic.env.q1_dr import Q1DRCfg
 from q1_supermimic.env.q1_velocity_env import (
     Q1VelocityEnv,
     Q1VelocityEnvCfg,
     make_q1_gencoord_representation,
 )
+from q1_supermimic.env.task_reward import Q1TaskRewardCfg
 from q1_supermimic.env.task_wm_env import TaskWorldModelEnv
 
 EVAL_REGIMES: dict[str, tuple[float, float, float]] = {
@@ -54,15 +56,21 @@ def evaluate_policy_and_wm(
     context_provider: NominalConstantContextProvider,
     env_cfg: Q1VelocityEnvCfg,
     history_length: int,
+    history_encoder: HistoryContextEncoder | None = None,
     amp_module: AMPModule | None = None,
     device: str = "cuda:0",
     envs_per_regime: int = 8,
     eval_steps: int = 400,  # 8.0 s @ 50 Hz
+    dr_preset: str | None = None,
+    context_mode: Literal["correct", "zero", "shuffled"] = "correct",
+    override_context: torch.Tensor | None = None,
+    dynamic_cmd_switch: bool = False,
     render_video_path: Path | None = None,
 ) -> dict:
     """Run independent deterministic evaluation in a fresh Q1 mjlab environment."""
     regime_names = list(EVAL_REGIMES.keys())
     num_envs = len(regime_names) * envs_per_regime
+    eval_dr = Q1DRCfg(enabled=False, eval_preset=dr_preset) if dr_preset is not None else Q1DRCfg(enabled=False)
     eval_cfg = Q1VelocityEnvCfg(
         num_envs=num_envs,
         physics_dt=env_cfg.physics_dt,
@@ -74,6 +82,7 @@ def evaluate_policy_and_wm(
         action_bound=env_cfg.action_bound,
         init_pos_z=env_cfg.init_pos_z,
         reward=env_cfg.reward,
+        dr=eval_dr,
     )
     env = Q1VelocityEnv(eval_cfg, device=device)
 
@@ -87,11 +96,27 @@ def evaluate_policy_and_wm(
 
     actor.eval()
     dynamics.eval()
+    if history_encoder is not None:
+        history_encoder.eval()
     if amp_module is not None:
         amp_module.eval()
 
-    # Clean deterministic history (NO observation noise during eval)
+    # Clean deterministic actor history (NO observation noise during eval)
     hist = obs["actor"].unsqueeze(1).repeat(1, history_length, 1)
+
+    # Sample-and-hold 64-frame Encoder history & latent buffer
+    use_enc = history_encoder is not None
+    enc_len = history_encoder.history_length if history_encoder is not None else 64
+    ctx_interval = max(1, history_encoder.cfg.context_update_interval_steps) if history_encoder is not None else 24
+    enc_hist = None
+    enc_mask = None
+    z_dyn = None
+    if use_enc and history_encoder is not None:
+        f0 = torch.cat([obs["actor"], obs["motor_torque"], obs["imu_accel"]], dim=-1)
+        enc_hist = f0.unsqueeze(1).repeat(1, enc_len, 1)
+        enc_mask = torch.zeros((num_envs, enc_len), dtype=torch.bool, device=device)
+        enc_mask[:, -1] = True
+        z_dyn = torch.zeros((num_envs, history_encoder.output_dim), device=device)
 
     alive_mask = torch.ones(num_envs, dtype=torch.bool, device=device)
     surv_steps = torch.zeros(num_envs, dtype=torch.float32, device=device)
@@ -105,15 +130,17 @@ def evaluate_policy_and_wm(
     amp_rew_sum = torch.zeros(num_envs, device=device)
     count_alive = torch.zeros(num_envs, device=device)
 
-    # Record trajectory window for open-loop WM evaluation (steps 20..60)
+    # Record trajectory window for open-loop WM evaluation (steps 72..120 -> full 64-frame history!)
+    wm_rec_start = min(max(72, enc_len), max(20, eval_steps - 32))
+    wm_rec_end = min(wm_rec_start + 30, eval_steps)
     rec_states: list[torch.Tensor] = []
     rec_actions: list[torch.Tensor] = []
     rec_prev_actions: list[torch.Tensor] = []
     rec_actor_obs: list[torch.Tensor] = []
     rec_gait_phase: list[torch.Tensor] = []
     rec_alive: list[torch.Tensor] = []
+    rec_z_at_start: torch.Tensor | None = None
 
-    # Optional offscreen video renderer (CPU MjData mirror of env 0..N forward regime)
     renderer = None
     mj_data_vis = None
     video_frames: list[np.ndarray] = []
@@ -132,21 +159,60 @@ def evaluate_policy_and_wm(
     mid_j = 0.5 * (lo_j + hi_j)
     half_j = 0.5 * (hi_j - lo_j)
 
+    # Optional dynamic command switching schedule (for P9.C multi-dynamics robustness)
+    switch_schedule = [
+        (0, (0.60, 0.0, 0.0)),
+        (100, (0.0, 0.30, 0.0)),
+        (200, (0.20, 0.0, 0.60)),
+        (300, (-0.35, 0.0, 0.0)),
+    ]
+
     for step_idx in range(eval_steps):
+        if dynamic_cmd_switch:
+            for s_t, c_val in switch_schedule:
+                if step_idx == s_t:
+                    cmd_tensor[:] = torch.tensor(c_val, device=device)
+                    env.set_fixed_commands(cmd_tensor)
+
         curr_full = obs["full_state"]
         curr_actor = obs["actor"]
         curr_phase = obs["gait_phase"]
         curr_clock = obs["phase_clock"]
         prev_act = env.last_action.clone()
 
-        td = TensorDict(
-            {"history": hist, "command": cmd_tensor, "phase_clock": curr_clock},
-            batch_size=[num_envs],
-            device=device,
-        )
+        # Sample-and-hold Dynamics Context update every `ctx_interval` steps
+        if use_enc and history_encoder is not None and enc_hist is not None and enc_mask is not None and z_dyn is not None:
+            if step_idx % ctx_interval == 0:
+                if override_context is not None:
+                    z_dyn = override_context.to(device=device, dtype=torch.float32)
+                    if z_dyn.shape[0] == 1:
+                        z_dyn = z_dyn.expand(num_envs, -1).contiguous()
+                elif context_mode == "zero":
+                    z_dyn.zero_()
+                else:
+                    z_new = history_encoder(enc_hist, enc_mask)
+                    if context_mode == "shuffled":
+                        perm = torch.roll(torch.arange(num_envs, device=device), shifts=envs_per_regime)
+                        z_new = z_new[perm]
+                    z_dyn = z_new
+
+        td_fields: dict[str, torch.Tensor] = {"history": hist, "command": cmd_tensor}
+        if actor.phase_dim > 0:
+            td_fields["phase_clock"] = curr_clock
+        if actor.context_dim > 0 and z_dyn is not None:
+            td_fields["context"] = z_dyn
+        td = TensorDict(td_fields, batch_size=[num_envs], device=device)
         actions = actor(td)
 
-        if 20 <= step_idx < 60:
+        if wm_rec_start <= step_idx < wm_rec_end:
+            if step_idx == wm_rec_start and use_enc and history_encoder is not None and enc_hist is not None and enc_mask is not None:
+                if context_mode == "zero":
+                    rec_z_at_start = torch.zeros((num_envs, history_encoder.output_dim), device=device)
+                elif override_context is not None:
+                    z_ov = override_context.to(device=device, dtype=torch.float32)
+                    rec_z_at_start = z_ov.expand(num_envs, -1).clone() if z_ov.shape[0] == 1 else z_ov.clone()
+                else:
+                    rec_z_at_start = history_encoder(enc_hist, enc_mask).clone()
             rec_states.append(curr_full.clone())
             rec_actions.append(actions.clone())
             rec_prev_actions.append(prev_act.clone())
@@ -186,20 +252,30 @@ def evaluate_policy_and_wm(
         task_rew_sum += m * reward
         amp_rew_sum += m * amp_r
 
-        # Freeze first-fall tracking per env
         alive_mask = alive_mask & ~terminated
+        done_b = (terminated | truncated).bool()
 
-        # Advance history
+        # Advance actor proprio history
         if history_length > 1:
             shifted = torch.cat([hist[:, 1:], next_obs["actor"].unsqueeze(1)], dim=1)
-            done_mask = (terminated | truncated).view(-1, 1, 1)
-            hist = torch.where(done_mask, next_obs["actor"].unsqueeze(1), shifted)
+            hist = torch.where(done_b.view(-1, 1, 1), next_obs["actor"].unsqueeze(1), shifted)
         else:
             hist = next_obs["actor"].unsqueeze(1)
+
+        # Advance 64-frame encoder history & validity mask
+        if use_enc and enc_hist is not None and enc_mask is not None:
+            f_next = torch.cat([next_obs["actor"], next_obs["motor_torque"], next_obs["imu_accel"]], dim=-1)
+            shifted_eh = torch.cat([enc_hist[:, 1:], f_next.unsqueeze(1)], dim=1)
+            enc_hist = torch.where(done_b.view(-1, 1, 1), f_next.unsqueeze(1), shifted_eh)
+            ones_col = torch.ones((num_envs, 1), dtype=torch.bool, device=device)
+            shifted_em = torch.cat([enc_mask[:, 1:], ones_col], dim=1)
+            reset_em = torch.zeros_like(enc_mask)
+            reset_em[:, -1] = True
+            enc_mask = torch.where(done_b.unsqueeze(-1), reset_em, shifted_em)
+
         obs = next_obs
 
         if renderer is not None and mj_data_vis is not None and step_idx % 2 == 0 and step_idx < 300:
-            # Render 25 fps (every 2nd 50 Hz step) for 6 s
             mj_data_vis.qpos[:] = env.sim.data.qpos[vis_env_idx].cpu().numpy()
             mj_data_vis.qvel[:] = env.sim.data.qvel[vis_env_idx].cpu().numpy()
             mujoco.mj_forward(env.sim.mj_model, mj_data_vis)
@@ -246,29 +322,29 @@ def evaluate_policy_and_wm(
         "real_amp_reward_rate": round(float((amp_rew_sum / denom).mean().item() / env.step_dt), 4),
     }
 
-    # Open-loop WM prediction audit (1-step, 8-step, 16-step) + Imagined vs Real reward gap!
+    # Open-loop WM prediction audit (1, 8, 16, 24 steps) + Imagined vs Real reward gap
     wm_audit = {}
-    if len(rec_states) >= 20:
-        states_seq = torch.stack(rec_states, dim=1)       # (N, T, 57)
-        actions_seq = torch.stack(rec_actions, dim=1)     # (N, T, 22)
-        alive_seq = torch.stack(rec_alive, dim=1)         # (N, T)
-        valid_env = alive_seq[:, :17].all(dim=1)
+    if len(rec_states) >= 25:
+        states_seq = torch.stack(rec_states, dim=1)
+        actions_seq = torch.stack(rec_actions, dim=1)
+        alive_seq = torch.stack(rec_alive, dim=1)
+        valid_env = alive_seq[:, :25].all(dim=1)
         if valid_env.any():
             s_v = states_seq[valid_env]
             a_v = actions_seq[valid_env]
             n_v = s_v.shape[0]
-            ctx_v = context_provider.get_context(n_v, device)
+            ctx_v = rec_z_at_start[valid_env] if rec_z_at_start is not None else context_provider.get_context(n_v, device)
             gt_rep = compute_gencoord_state(s_v)
             aux = s_v[:, 0, :7]
             rep = gt_rep[:, 0]
             preds = []
-            for k in range(16):
+            for k in range(24):
                 aux, rep = dynamics(rep, a_v[:, k], aux, ctx_v)
                 preds.append(rep)
-            pred_seq = torch.stack(preds, dim=1)  # (n_v, 16, 54)
-            gt_next = gt_rep[:, 1:17]
+            pred_seq = torch.stack(preds, dim=1)  # (n_v, 24, 54)
+            gt_next = gt_rep[:, 1:25]
 
-            for h in (1, 8, 16):
+            for h in (1, 8, 16, 24):
                 pz, pg, pv, pw, pq, pvj = decompose_rep_state(pred_seq[:, :h])
                 gz, gg, gv, gw, gq, gvj = decompose_rep_state(gt_next[:, :h])
                 wm_audit[f"open_loop_h{h}"] = {
@@ -280,7 +356,7 @@ def evaluate_policy_and_wm(
                     "joint_vel_rmse_rps": round(float(torch.sqrt(((pvj - gvj) ** 2).mean()).item()), 5),
                 }
 
-            # Imagined closed-loop reward rate from the same start states (exploitation check!)
+            # Imagined closed-loop reward rate from the same start states
             rep_obj = make_q1_gencoord_representation(
                 env.default_joint_pos, env.soft_joint_pos_limits, env.fk, env.step_dt, eval_cfg.decimation, device
             )
@@ -295,6 +371,7 @@ def evaluate_policy_and_wm(
                 history_length=history_length,
                 amp_module=amp_module,
                 use_phase_clock_obs=(actor.phase_dim > 0),
+                actor_uses_context=(actor.context_dim > 0),
             )
             start_idx = max(0, history_length - 1)
             start_batch = TensorDict(
@@ -316,21 +393,23 @@ def evaluate_policy_and_wm(
             obs_i = wm_env.reset(start_batch)
             img_task_sum = 0.0
             img_amp_sum = 0.0
-            for _ in range(16):
+            for _ in range(24):
                 a_i = actor(obs_i)
                 obs_i, _, _, tr, ar = wm_env.step(a_i)
                 img_task_sum += float(tr.mean().item())
                 img_amp_sum += float(ar.mean().item())
-            img_task_rate = img_task_sum / (16 * env.step_dt)
-            img_amp_rate = img_amp_sum / (16 * env.step_dt)
-            wm_audit["imagined_task_reward_rate_h16"] = round(img_task_rate, 4)
-            wm_audit["imagined_amp_reward_rate_h16"] = round(img_amp_rate, 4)
+            img_task_rate = img_task_sum / (24 * env.step_dt)
+            img_amp_rate = img_amp_sum / (24 * env.step_dt)
+            wm_audit["imagined_task_reward_rate_h24"] = round(img_task_rate, 4)
+            wm_audit["imagined_amp_reward_rate_h24"] = round(img_amp_rate, 4)
             wm_audit["imagination_minus_real_task_gap"] = round(
                 img_task_rate - overall["real_task_reward_rate"], 4
             )
 
     env.close()
     return {
+        "dr_preset": dr_preset or "nominal",
+        "context_mode": context_mode,
         "overall": overall,
         "per_regime": per_regime,
         "wm_open_loop_audit": wm_audit,
@@ -343,18 +422,25 @@ class EvalCliCfg:
     checkpoint: str
     output_json: str | None = None
     video_path: str | None = None
+    dr_preset: str | None = None
+    context_mode: Literal["correct", "zero", "shuffled"] = "correct"
+    dynamic_cmd_switch: bool = False
     envs_per_regime: int = 8
     eval_steps: int = 400
     device: str = "cuda:0"
 
 
 def load_models_for_eval(ckpt_path: Path, device: str = "cuda:0"):
+    """Load Actor, Dynamics, ContextProvider, optional HistoryContextEncoder & AMPModule."""
     payload = torch.load(ckpt_path, map_location=device, weights_only=False)
     cfg_d = payload["config"]
     env_d = cfg_d["env"]
-    from q1_supermimic.env.task_reward import Q1TaskRewardCfg
 
-    rew_cfg = Q1TaskRewardCfg(**env_d["reward"])
+    rew_dict = dict(env_d["reward"])
+    # Backward compatibility: legacy v1/v2/v3 checkpoints saved before `use_gait_phase_reward` existed
+    if "use_gait_phase_reward" not in rew_dict:
+        rew_dict["use_gait_phase_reward"] = True
+    rew_cfg = Q1TaskRewardCfg(**rew_dict)
     env_cfg = Q1VelocityEnvCfg(
         num_envs=1,
         physics_dt=env_d["physics_dt"],
@@ -365,7 +451,6 @@ def load_models_for_eval(ckpt_path: Path, device: str = "cuda:0"):
         init_pos_z=env_d["init_pos_z"],
         reward=rew_cfg,
     )
-    # Build tiny env to obtain representation metadata
     tmp_env = Q1VelocityEnv(env_cfg, device=device)
     rep = make_q1_gencoord_representation(
         tmp_env.default_joint_pos,
@@ -377,10 +462,24 @@ def load_models_for_eval(ckpt_path: Path, device: str = "cuda:0"):
     )
     ctx = NominalConstantContextProvider(int(cfg_d["context_dim"])).to(device)
     ctx.load_state_dict(payload["context_provider"])
+
+    # Optional Fleet V1 History Context Encoder
+    history_encoder: HistoryContextEncoder | None = None
+    enc_d = cfg_d.get("encoder", {})
+    if enc_d.get("enabled", False) and "history_encoder" in payload:
+        enc_kw = dict(enc_d)
+        if "dilations" in enc_kw:
+            enc_kw["dilations"] = tuple(enc_kw["dilations"])
+        history_encoder = HistoryContextEncoder(HistoryEncoderCfg(**enc_kw)).to(device)
+        history_encoder.load_state_dict(payload["history_encoder"])
+
+    eff_ctx_dim = history_encoder.output_dim if history_encoder is not None else ctx.output_dim
+    actor_ctx_dim = history_encoder.output_dim if history_encoder is not None else 0
+
     dyn = Dynamics(
         representation=rep,
         num_actions=22,
-        sim_ctx_dim=ctx.output_dim,
+        sim_ctx_dim=eff_ctx_dim,
         action_scale=tmp_env.action_scale,
         action_offset=tmp_env.action_offset,
         hidden_dims=tuple(cfg_d["dynamics_hidden_dims"]),
@@ -391,7 +490,6 @@ def load_models_for_eval(ckpt_path: Path, device: str = "cuda:0"):
     if "use_phase_clock_obs" in cfg_d:
         use_phase_clock_obs = bool(cfg_d["use_phase_clock_obs"])
     else:
-        # Backward-compat with legacy v1/v2 checkpoints without explicit key
         use_phase_clock_obs = int(payload["actor"]["cmd_encoder.0.weight"].shape[1]) > 3
     actor = Q1TaskActor(
         obs_dim=72,
@@ -401,6 +499,7 @@ def load_models_for_eval(ckpt_path: Path, device: str = "cuda:0"):
         hidden_dims=tuple(cfg_d["actor_hidden_dims"]),
         action_bound=env_cfg.action_bound,
         phase_dim=2 if use_phase_clock_obs else 0,
+        context_dim=actor_ctx_dim,
     ).to(device)
     actor.load_state_dict(payload["actor"])
 
@@ -413,23 +512,27 @@ def load_models_for_eval(ckpt_path: Path, device: str = "cuda:0"):
         amp_module.load_state_dict(payload["amp_module"])
 
     tmp_env.close()
-    return actor, dyn, ctx, env_cfg, hist_len, amp_module, payload.get("counters", {})
+    return actor, dyn, ctx, env_cfg, hist_len, amp_module, payload.get("counters", {}), history_encoder
 
 
 def main() -> None:
     cli = tyro.cli(EvalCliCfg)
     ckpt = Path(cli.checkpoint)
-    actor, dyn, ctx, env_cfg, hist_len, amp_module, counters = load_models_for_eval(ckpt, cli.device)
+    actor, dyn, ctx, env_cfg, hist_len, amp_module, counters, history_encoder = load_models_for_eval(ckpt, cli.device)
     res = evaluate_policy_and_wm(
         actor=actor,
         dynamics=dyn,
         context_provider=ctx,
         env_cfg=env_cfg,
         history_length=hist_len,
+        history_encoder=history_encoder,
         amp_module=amp_module,
         device=cli.device,
         envs_per_regime=cli.envs_per_regime,
         eval_steps=cli.eval_steps,
+        dr_preset=cli.dr_preset,
+        context_mode=cli.context_mode,
+        dynamic_cmd_switch=cli.dynamic_cmd_switch,
         render_video_path=Path(cli.video_path) if cli.video_path else None,
     )
     res["checkpoint"] = str(ckpt)

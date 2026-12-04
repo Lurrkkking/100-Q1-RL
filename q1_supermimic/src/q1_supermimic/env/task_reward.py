@@ -49,10 +49,11 @@ class Q1TaskRewardCfg:
     w_ori_xy: float = -3.0            # -3.0 * ||g_xy||^2 (0 at upright, strong restoring grad)
     w_alive: float = 0.15
 
-    # Differentiable FK phase-synchronized alternating gait (gentle symmetry-breaking cue
-    # so AMP + velocity tracking govern natural stride instead of inducing hopping).
-    gait_freq: float = 1.25           # 1.25 Hz natural walking cadence (0.80 s/cycle)
-    w_foot_swing_clearance: float = 0.5
+    # Phase-free locomotion: rely on velocity tracking + mirrored LSGAN-AMP + physical
+    # anti-hopping constraints (no gait clock and no unpaced swing-speed hack).
+    use_gait_phase_reward: bool = False
+    gait_freq: float = 1.25           # legacy only when use_gait_phase_reward=True
+    w_foot_swing_clearance: float = 0.0
     target_swing_height: float = 0.050  # 5.0 cm clearance scale
     swing_height_sigma: float = 0.040
     w_stand_feet_planted: float = 1.0
@@ -61,9 +62,10 @@ class Q1TaskRewardCfg:
     # calibrated with reference to Q1 clear_cmd_stage1 physical scales).
     w_base_height: float = -5.0
     target_base_height: float = 0.41
-    w_lin_vel_z: float = -3.0         # strong anti-bounce vertical velocity penalty
+    w_lin_vel_z: float = -4.5         # strong anti-bounce vertical velocity penalty
+    w_double_flight: float = -40.0    # smooth penalty whenever BOTH feet leave ground (>1.2 cm)
     w_ang_vel_xy: float = -0.25
-    w_action_rate: float = -0.20      # strong smoothness penalty (prevents high-freq twitching)
+    w_action_rate: float = -0.35      # strong smoothness penalty (prevents choppy hopping)
     w_joint_limits: float = -5.0
     w_joint_posture: float = -0.15
     w_joint_vel: float = -2.0e-4
@@ -205,11 +207,8 @@ def compute_q1_task_reward(
     foot_sole_z = feet_pos_w[..., 2] - Q1_FOOT_SOLE_Z_OFFSET  # (B, 2), ~0 when on ground
     foot_xy_spd = torch.sqrt(feet_vel_w[..., 0] ** 2 + feet_vel_w[..., 1] ** 2 + 1e-8)
 
-    if gait_phase is not None:
-        # Zero-at-rest alternating single-foot lift:
-        # When sin(2*pi*phi) > 0, reward lifting left foot (tanh(z_L / h) capped at 1)
-        # while right foot stays planted (exp(-(z_R / 0.025)^2)); symmetric for right foot.
-        # Value at rest (z_L = z_R = 0) is strictly 0.0, while d(r)/d(z_swing) is maximal at z=0!
+    if cfg.use_gait_phase_reward and gait_phase is not None:
+        # Legacy phase-conditioned alternating single-foot lift (disabled in Fleet V1).
         sin_p = torch.sin(2.0 * torch.pi * gait_phase)
         lift = torch.tanh(foot_sole_z.clamp(min=0.0) / cfg.target_swing_height)
         excess = (foot_sole_z - 1.6 * cfg.target_swing_height).clamp(min=0.0)
@@ -220,9 +219,13 @@ def compute_q1_task_reward(
         alt_lift = l_phase * lift[..., 0] * stance[..., 1] + r_phase * lift[..., 1] * stance[..., 0]
         r_swing = cfg.w_foot_swing_clearance * is_moving * alt_lift
     else:
-        swing_h = torch.exp(-((foot_sole_z - cfg.target_swing_height) / cfg.swing_height_sigma) ** 2)
+        # Strictly phase-free alternating single-foot swing clearance:
+        # Zero at rest (z=0 and v=0), maximal when ONE foot lifts & swings while the OTHER stays planted.
+        lift = torch.tanh(foot_sole_z.clamp(min=0.0) / cfg.target_swing_height)
+        excess = (foot_sole_z - 1.6 * cfg.target_swing_height).clamp(min=0.0)
+        lift = lift * torch.exp(-((excess / 0.04) ** 2))
         swing_v = torch.tanh(foot_xy_spd / 0.25)
-        swing_score = swing_h * swing_v
+        swing_score = lift * swing_v
         stance_score = torch.exp(-((foot_sole_z / 0.025) ** 2))
         alt_gait = torch.maximum(
             swing_score[..., 0] * stance_score[..., 1],
@@ -281,9 +284,14 @@ def compute_q1_task_reward(
     soft_contact = torch.sigmoid((0.018 - foot_sole_z) / 0.006)
     r_slip = cfg.w_feet_slip_soft * torch.sum(soft_contact * (foot_xy_spd ** 2), dim=-1)
 
+    # Smooth anti-double-flight penalty: zero whenever at least one foot is within 1.2 cm of ground
+    min_foot_z = torch.minimum(foot_sole_z[..., 0], foot_sole_z[..., 1])
+    flight_excess = (min_foot_z - 0.012).clamp(min=0.0)
+    r_double_flight = cfg.w_double_flight * (torch.sqrt(flight_excess ** 2 + 1e-6) - 1e-3)
+
     total_rate = (
         r_lin + r_ang + r_upright + r_alive + r_swing + r_stand
-        + r_height + r_vz + r_wxy
+        + r_height + r_vz + r_wxy + r_double_flight
         + r_act_rate + r_jlim + r_posture + r_jvel
         + r_feet_dist + r_feet_ori + r_feet_heading + r_slip
     )
@@ -297,6 +305,7 @@ def compute_q1_task_reward(
         "stand_planted": dt * r_stand,
         "base_height": dt * r_height,
         "lin_vel_z": dt * r_vz,
+        "double_flight": dt * r_double_flight,
         "ang_vel_xy": dt * r_wxy,
         "action_rate": dt * r_act_rate,
         "joint_limits": dt * r_jlim,

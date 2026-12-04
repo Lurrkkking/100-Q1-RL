@@ -43,6 +43,7 @@ class TaskWorldModelEnv:
         history_length: int,
         amp_module: AMPModule | None = None,
         use_phase_clock_obs: bool = False,
+        actor_uses_context: bool = False,
     ) -> None:
         self.dynamics = dynamics
         self.representation = representation
@@ -54,6 +55,7 @@ class TaskWorldModelEnv:
         self.history_length = history_length
         self.amp_module = amp_module
         self.use_phase_clock_obs = bool(use_phase_clock_obs)
+        self.actor_uses_context = bool(actor_uses_context)
         self.dt = representation.dt
 
         # Analytically calibrated per-step reward upper bound (task + optional AMP)
@@ -78,7 +80,10 @@ class TaskWorldModelEnv:
         self.last_actions = batch["prev_action"].detach()
         self.sim_ctx = batch["sim_ctx"].detach()
         self.commands = batch["command"].detach()
-        self.gait_phase = batch["gait_phase"].detach()
+        if "gait_phase" in batch.keys():
+            self.gait_phase = batch["gait_phase"].detach()
+        else:
+            self.gait_phase = torch.zeros(full_states.shape[0], device=full_states.device)
 
         if self.amp_enabled:
             self._prev_amp_feat = extract_q1_amp_features(
@@ -106,7 +111,8 @@ class TaskWorldModelEnv:
 
         # Single differentiable FK pass shared by task reward and AMP features
         body_kin = compute_q1_fk_bodies(self.aux_state, self.rep_state, self.fk)
-        self.gait_phase = (self.gait_phase + self.reward_cfg.gait_freq * self.dt) % 1.0
+        if self.reward_cfg.use_gait_phase_reward or self.use_phase_clock_obs:
+            self.gait_phase = (self.gait_phase + self.reward_cfg.gait_freq * self.dt) % 1.0
 
         term_prob = compute_q1_soft_termination(self.rep_state, self.reward_cfg)
         task_reward, _ = compute_q1_task_reward(
@@ -122,7 +128,7 @@ class TaskWorldModelEnv:
             cfg=self.reward_cfg,
             dt=self.dt,
             body_kinematics=body_kin,
-            gait_phase=self.gait_phase,
+            gait_phase=self.gait_phase if self.reward_cfg.use_gait_phase_reward else None,
         )
 
         if self.amp_enabled:
@@ -170,14 +176,14 @@ class TaskWorldModelEnv:
         if self.use_phase_clock_obs:
             phase_clock = compute_phase_clock(self.gait_phase, self.commands)
             critic = torch.cat([self.rep_state, self.commands, phase_clock, self.sim_ctx], dim=-1)
-            return TensorDict(
-                {"history": history, "command": self.commands, "phase_clock": phase_clock, "critic": critic},
-                batch_size=[history.shape[0]],
-                device=history.device,
-            )
-        critic = torch.cat([self.rep_state, self.commands, self.sim_ctx], dim=-1)
+            fields = {"history": history, "command": self.commands, "phase_clock": phase_clock, "critic": critic}
+        else:
+            critic = torch.cat([self.rep_state, self.commands, self.sim_ctx], dim=-1)
+            fields = {"history": history, "command": self.commands, "critic": critic}
+        if self.actor_uses_context:
+            fields["context"] = self.sim_ctx
         return TensorDict(
-            {"history": history, "command": self.commands, "critic": critic},
+            fields,
             batch_size=[history.shape[0]],
             device=history.device,
         )

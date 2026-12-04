@@ -27,6 +27,7 @@ def save_full_checkpoint(
     wm_optimizers: list[torch.optim.Optimizer],
     actor_optimizers: list[torch.optim.Optimizer],
     critic_optimizers: list[torch.optim.Optimizer],
+    history_encoder: torch.nn.Module | None = None,
     amp_module: torch.nn.Module | None = None,
     amp_optimizer: torch.optim.Optimizer | None = None,
     counters: dict[str, Any] | None = None,
@@ -47,6 +48,8 @@ def save_full_checkpoint(
         "counters": counters or {},
         "config": asdict(config) if (config is not None and hasattr(config, "__dataclass_fields__")) else config,
     }
+    if history_encoder is not None:
+        payload["history_encoder"] = history_encoder.state_dict()
     if amp_module is not None:
         payload["amp_module"] = amp_module.state_dict()
     if amp_optimizer is not None:
@@ -58,7 +61,14 @@ def save_full_checkpoint(
     tmp_path.replace(ckpt_path)
 
     # Also write modular component files for convenient standalone inference/export
-    torch.save({"dynamics": payload["dynamics"], "context_provider": payload["context_provider"]}, ckpt_dir / f"world_model_{tag}.pt")
+    wm_bundle: dict[str, Any] = {
+        "dynamics": payload["dynamics"],
+        "context_provider": payload["context_provider"],
+    }
+    if history_encoder is not None:
+        wm_bundle["history_encoder"] = payload["history_encoder"]
+        torch.save(payload["history_encoder"], ckpt_dir / f"encoder_{tag}.pt")
+    torch.save(wm_bundle, ckpt_dir / f"world_model_{tag}.pt")
     torch.save(payload["actor"], ckpt_dir / f"actor_{tag}.pt")
     torch.save(payload["critic"], ckpt_dir / f"critic_{tag}.pt")
     if amp_module is not None:
@@ -92,6 +102,7 @@ def load_full_checkpoint(
     wm_optimizers: list[torch.optim.Optimizer] | None = None,
     actor_optimizers: list[torch.optim.Optimizer] | None = None,
     critic_optimizers: list[torch.optim.Optimizer] | None = None,
+    history_encoder: torch.nn.Module | None = None,
     amp_module: torch.nn.Module | None = None,
     amp_optimizer: torch.optim.Optimizer | None = None,
     replay_buffer: ReplayBuffer | None = None,
@@ -103,6 +114,8 @@ def load_full_checkpoint(
     context_provider.load_state_dict(payload["context_provider"])
     actor.load_state_dict(payload["actor"])
     critic.load_state_dict(payload["critic"])
+    if history_encoder is not None and "history_encoder" in payload:
+        history_encoder.load_state_dict(payload["history_encoder"])
 
     if wm_optimizers is not None and "wm_optimizers" in payload:
         for opt, sd in zip(wm_optimizers, payload["wm_optimizers"], strict=True):
