@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "q1-supermimic"
+version = "0.1.0"
+description = "Q1 22-DoF Velocity Tracking Task RL + Optional AMP built on SuperMimic and mjlab."
+requires-python = ">=3.13,<3.14"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]

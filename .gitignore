@@ -1,0 +1,21 @@
+# Python / Packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Heavy runtime caches, toolchains, and training outputs
+env_runtime/cache/
+env_runtime/python/
+env_runtime/tmp/
+env_runtime/xdg-data/
+env_runtime/runs/
+
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
