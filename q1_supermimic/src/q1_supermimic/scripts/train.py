@@ -14,12 +14,10 @@ def main() -> None:
     cfg = tyro.cli(Q1TrainCfg)
     runner = Q1SuperMimicRunner(cfg)
     if cfg.resume_from is not None:
-        ckpt_p = Path(cfg.resume_from)
-        rep_p = ckpt_p.parent / ckpt_p.name.replace("checkpoint_", "replay_")
-        runner.load_checkpoint(ckpt_p, replay_path=rep_p if rep_p.exists() else None)
         print(
-            f"[train] Resumed from {ckpt_p} at iter={runner.iteration}, "
-            f"replay_transitions={runner.replay_buffer.num_transitions}",
+            f"[train] Resumed from {cfg.resume_from} at iter={runner.iteration}, "
+            f"replay_transitions={runner.replay_buffer.num_transitions}, "
+            f"actor_uses_context={runner._actor_uses_context}, reinit_actor={cfg.reinit_actor_on_resume}",
             flush=True,
         )
 

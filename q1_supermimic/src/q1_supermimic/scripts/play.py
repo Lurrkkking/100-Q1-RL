@@ -12,6 +12,7 @@ import torch
 import tyro
 from tensordict import TensorDict
 
+from q1_supermimic.algo.history_encoder import CausalContextSmoother
 from q1_supermimic.env.q1_dr import Q1DRCfg
 from q1_supermimic.env.q1_velocity_env import Q1VelocityEnv, Q1VelocityEnvCfg
 from q1_supermimic.scripts.evaluate import load_models_for_eval
@@ -63,12 +64,22 @@ def main() -> None:
     enc_hist = None
     enc_mask = None
     z_dyn = None
+    ctx_smoother = None
+    env0 = torch.zeros(1, dtype=torch.long, device=cli.device)
     if use_enc and history_encoder is not None:
         f0 = torch.cat([obs["actor"], obs["motor_torque"], obs["imu_accel"]], dim=-1)
         enc_hist = f0.unsqueeze(1).repeat(1, enc_len, 1)
         enc_mask = torch.zeros((1, enc_len), dtype=torch.bool, device=cli.device)
         enc_mask[:, -1] = True
         z_dyn = torch.zeros((1, history_encoder.output_dim), device=cli.device)
+        ctx_smoother = CausalContextSmoother(
+            1,
+            history_encoder.output_dim,
+            enabled=history_encoder.cfg.context_smoothing_enabled,
+            beta=history_encoder.cfg.context_smoothing_beta,
+            num_anchors=history_encoder.cfg.context_smoothing_num_anchors,
+            device=cli.device,
+        )
 
     steps = int(round(cli.duration_s / env.step_dt))
     if cli.mode == "video":
@@ -78,7 +89,8 @@ def main() -> None:
         for s in range(steps):
             if use_enc and history_encoder is not None and enc_hist is not None and enc_mask is not None:
                 if s % ctx_interval == 0:
-                    z_dyn = history_encoder(enc_hist, enc_mask)
+                    z_raw = history_encoder(enc_hist, enc_mask)
+                    z_dyn = ctx_smoother.push_and_compute(env0, z_raw) if ctx_smoother is not None else z_raw
             td_f: dict[str, torch.Tensor] = {"history": hist, "command": cmd}
             if actor.phase_dim > 0:
                 td_f["phase_clock"] = obs["phase_clock"]
@@ -102,6 +114,8 @@ def main() -> None:
                     reset_m,
                     torch.cat([enc_mask[:, 1:], torch.ones((1, 1), dtype=torch.bool, device=cli.device)], dim=1),
                 )
+                if ctx_smoother is not None:
+                    ctx_smoother.reset(done_b)
             if s % 2 == 0:
                 mj_data.qpos[:] = env.sim.data.qpos[0].cpu().numpy()
                 mj_data.qvel[:] = env.sim.data.qvel[0].cpu().numpy()
@@ -131,7 +145,8 @@ def main() -> None:
             env.set_fixed_commands(cmd)
             if use_enc and history_encoder is not None and enc_hist is not None and enc_mask is not None:
                 if s % ctx_interval == 0:
-                    z_dyn = history_encoder(enc_hist, enc_mask)
+                    z_raw = history_encoder(enc_hist, enc_mask)
+                    z_dyn = ctx_smoother.push_and_compute(env0, z_raw) if ctx_smoother is not None else z_raw
             td_f = {"history": hist, "command": cmd}
             if actor.phase_dim > 0:
                 td_f["phase_clock"] = obs["phase_clock"]
@@ -155,6 +170,8 @@ def main() -> None:
                     reset_m,
                     torch.cat([enc_mask[:, 1:], torch.ones((1, 1), dtype=torch.bool, device=cli.device)], dim=1),
                 )
+                if ctx_smoother is not None:
+                    ctx_smoother.reset(done_b)
             mj_data.qpos[:] = env.sim.data.qpos[0].cpu().numpy()
             mujoco.mj_forward(env.sim.mj_model, mj_data)
             scene.update(mj_data)

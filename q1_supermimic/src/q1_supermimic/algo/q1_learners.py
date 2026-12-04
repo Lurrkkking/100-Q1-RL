@@ -36,6 +36,7 @@ from q1_supermimic.algo.history_encoder import (
     HistoryContextEncoder,
     Q1_ENCODER_PROPRIO_DIM,
     Q1_ENCODER_TORQUE_DIM,
+    compute_anchor_smoothing_weights,
 )
 from q1_supermimic.env.task_wm_env import TaskWorldModelEnv
 
@@ -61,16 +62,21 @@ def add_encoder_sensor_noise(
 
 @dataclass
 class Q1WorldModelLearnerCfg(WorldModelLearnerCfg):
-    """Extends SuperMimic's WorldModelLearnerCfg with explicit base velocity supervision."""
+    """Extends SuperMimic's WorldModelLearnerCfg with explicit base velocity supervision & V2a consistency."""
 
     # Explicit Bryson-scaled base linear & angular velocity supervision (P3.3):
-    # Upstream GenCoordRepresentation.loss_blocks scores only root_pos, root_ori, joint_pos,
-    # joint_vel. Adding explicit v_b (nominal_error=0.25 m/s -> w=16) and w_b (0.50 rad/s -> w=4)
-    # supplies direct velocity-level dynamics gradients (friction slip & payload inertia) to
-    # both Dynamics and HistoryContextEncoder without swamping root pose integration.
     supervise_base_vel: bool = True
     nominal_error_lin_vel: float = 0.25
     nominal_error_ang_vel: float = 0.50
+
+    # Fleet V2a Temporal Dynamics Consistency (P1):
+    # L_total = L_WM + consistency_loss_weight * mean((E(H_t) - E(H_{t-Delta}))^2)
+    # Applied strictly to Encoder only (zero gradient into Dynamics), using full-64-frame
+    # same-episode / same-robot backward causal pairs with Delta in [min, max].
+    consistency_loss_weight: float = 0.0
+    consistency_delta_min: int = 64
+    consistency_delta_max: int = 128
+    consistency_cross_cmd_boost: float = 2.0
 
 
 @dataclass
@@ -165,12 +171,27 @@ class Q1WorldModelLearner:
             p.requires_grad_(True)
 
         use_graph = self.use_cuda_graph and self._all_params[0].is_cuda
+        use_consistency = (
+            self.history_encoder is not None
+            and float(getattr(self.cfg, "consistency_loss_weight", 0.0)) > 0.0
+        )
+        use_smoothing = (
+            self.history_encoder is not None
+            and bool(self.history_encoder.cfg.context_smoothing_enabled)
+            and float(self.history_encoder.cfg.context_smoothing_beta) < 1.0
+            and int(self.history_encoder.cfg.context_smoothing_num_anchors) > 1
+        )
         totals: dict[str, torch.Tensor] = {}
         n = 0
         for td in data:
             n += 1
             if self.history_encoder is not None:
-                batch_td = td.select("state", "action", "enc_history", "enc_valid_mask")
+                keys = ["state", "action", "enc_history", "enc_valid_mask"]
+                if use_consistency and "pair_enc_history" in td.keys():
+                    keys.extend(["pair_enc_history", "pair_enc_valid_mask", "pair_valid"])
+                if use_smoothing and "enc_anchor_histories" in td.keys():
+                    keys.extend(["enc_anchor_histories", "enc_anchor_valid_masks", "enc_anchor_present"])
+                batch_td = td.select(*keys)
             else:
                 batch_td = td.select("state", "action", "sim_ctx")
             out = self._captured_update(batch_td) if use_graph else self._train_batch(batch_td)
@@ -180,21 +201,54 @@ class Q1WorldModelLearner:
 
         return {k: v / n for k, v in totals.items()}
 
+    def _encode_effective_context(self, td: TensorDict) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(ctx_effective, z_raw_current)`` for WM rollout & optional V2a consistency."""
+        assert self.history_encoder is not None
+        cfg_e = self.history_encoder.cfg
+        use_smoothing = (
+            bool(cfg_e.context_smoothing_enabled)
+            and float(cfg_e.context_smoothing_beta) < 1.0
+            and int(cfg_e.context_smoothing_num_anchors) > 1
+            and "enc_anchor_histories" in td.keys()
+        )
+        if use_smoothing:
+            a_hist = td["enc_anchor_histories"]        # (B, K, L, 97)
+            a_mask = td["enc_anchor_valid_masks"]      # (B, K, L)
+            a_pres = td["enc_anchor_present"]          # (B, K)
+            B, K, L, D_in = a_hist.shape
+            noisy_a = add_encoder_sensor_noise(
+                a_hist.reshape(B * K, L, D_in),
+                self.representation,
+                cfg_e.torque_noise_std,
+                cfg_e.imu_acc_noise_std,
+            )
+            with torch.autocast("cuda", torch.bfloat16, enabled=noisy_a.is_cuda):
+                z_all = self.history_encoder(noisy_a, a_mask.reshape(B * K, L)).float().view(B, K, -1)
+            w = compute_anchor_smoothing_weights(a_pres, cfg_e.context_smoothing_beta)  # (B, K)
+            ctx_eff = (w.unsqueeze(-1) * z_all).sum(dim=1)
+            # If consistency loss is also active, compute raw z at start_age (or anchor 0)
+            z_raw = z_all[:, 0]
+            return ctx_eff, z_raw
+
+        enc_hist = add_encoder_sensor_noise(
+            td["enc_history"],
+            self.representation,
+            cfg_e.torque_noise_std,
+            cfg_e.imu_acc_noise_std,
+        )
+        with torch.autocast("cuda", torch.bfloat16, enabled=enc_hist.is_cuda):
+            ctx = self.history_encoder(enc_hist, td["enc_valid_mask"]).float()
+        return ctx, ctx
+
     def _train_batch(self, td: TensorDict) -> dict[str, torch.Tensor]:
         full_states = td["state"]
         actions = td["action"]
         all_rep = self.representation.represent(full_states)
         all_aux = self.representation.extract_aux_state(full_states)
 
+        z_raw: torch.Tensor | None = None
         if self.history_encoder is not None:
-            enc_hist = add_encoder_sensor_noise(
-                td["enc_history"],
-                self.representation,
-                self.history_encoder.cfg.torque_noise_std,
-                self.history_encoder.cfg.imu_acc_noise_std,
-            )
-            with torch.autocast("cuda", torch.bfloat16, enabled=enc_hist.is_cuda):
-                ctx = self.history_encoder(enc_hist, td["enc_valid_mask"]).float()
+            ctx, z_raw = self._encode_effective_context(td)
         else:
             raw_ctx = td["sim_ctx"]
             ctx = raw_ctx[:, 0] if raw_ctx.ndim == 3 else raw_ctx
@@ -204,10 +258,56 @@ class Q1WorldModelLearner:
         loss_state, group_mse = self._compute_losses(
             pred_rep, pred_aux, all_rep[:, 1 : 1 + n_roll], all_aux[:, 1 : 1 + n_roll]
         )
-        grad_norm = _optimize_step(self.optimizers, loss_state, self._all_params, max_norm=1.0)
+
+        lam_inv = float(getattr(self.cfg, "consistency_loss_weight", 0.0))
+        loss_inv = loss_state.new_zeros(())
+        pair_valid_frac = loss_state.new_zeros(())
+        pair_z_l2 = loss_state.new_zeros(())
+        total_loss = loss_state
+
+        if self.history_encoder is not None and lam_inv > 0.0 and "pair_enc_history" in td.keys():
+            assert z_raw is not None
+            # If smoothing was active, encode start_age directly so pair (t, t-Delta) is exact
+            if "enc_anchor_histories" in td.keys():
+                enc_h_t = add_encoder_sensor_noise(
+                    td["enc_history"],
+                    self.representation,
+                    self.history_encoder.cfg.torque_noise_std,
+                    self.history_encoder.cfg.imu_acc_noise_std,
+                )
+                with torch.autocast("cuda", torch.bfloat16, enabled=enc_h_t.is_cuda):
+                    z_t = self.history_encoder(enc_h_t, td["enc_valid_mask"]).float()
+            else:
+                z_t = z_raw
+            pair_hist = add_encoder_sensor_noise(
+                td["pair_enc_history"],
+                self.representation,
+                self.history_encoder.cfg.torque_noise_std,
+                self.history_encoder.cfg.imu_acc_noise_std,
+            )
+            with torch.autocast("cuda", torch.bfloat16, enabled=pair_hist.is_cuda):
+                z_prev = self.history_encoder(pair_hist, td["pair_enc_valid_mask"]).float()
+            p_mask = td["pair_valid"].float()
+            denom = p_mask.sum().clamp(min=1.0)
+            # Strictly Encoder-only temporal consistency loss (zero gradient into Dynamics!)
+            diff = z_t - z_prev
+            per_pair_mse = diff.pow(2).mean(dim=-1)
+            loss_inv = (per_pair_mse * p_mask).sum() / denom
+            pair_valid_frac = p_mask.mean()
+            pair_z_l2 = (diff.detach().norm(dim=-1) * p_mask).sum() / denom
+            total_loss = loss_state + lam_inv * loss_inv
+
+        grad_norm = _optimize_step(self.optimizers, total_loss, self._all_params, max_norm=1.0)
 
         ch_err = self._channel_rmse(pred_rep.detach(), all_rep[:, 1 : 1 + n_roll].detach())
-        out: dict[str, torch.Tensor] = {"Loss/state": loss_state.detach()}
+        out: dict[str, torch.Tensor] = {
+            "Loss/state": loss_state.detach(),
+            "Loss/total": total_loss.detach(),
+        }
+        if self.history_encoder is not None and lam_inv > 0.0:
+            out["Loss/consistency"] = loss_inv.detach()
+            out["Encoder/pair_valid_frac"] = pair_valid_frac.detach()
+            out["Encoder/pair_z_l2_diff"] = pair_z_l2.detach()
         for name, val in zip(self.loss_group_weights.keys(), group_mse.detach(), strict=True):
             out[f"Loss/{name}"] = val
         ch_names = ["height", "ori_g", "lin_vel", "ang_vel", "joint_pos", "joint_vel"]
@@ -340,16 +440,46 @@ class Q1ActorCriticLearner:
             n += 1
             # Recompute fresh detached z_dyn from raw Replay history using current Encoder
             if self.history_encoder is not None and "enc_history" in start.keys():
+                cfg_e = self.history_encoder.cfg
+                use_smoothing = (
+                    bool(cfg_e.context_smoothing_enabled)
+                    and float(cfg_e.context_smoothing_beta) < 1.0
+                    and int(cfg_e.context_smoothing_num_anchors) > 1
+                    and "enc_anchor_histories" in start.keys()
+                )
                 with torch.no_grad():
-                    enc_hist = add_encoder_sensor_noise(
-                        start["enc_history"],
-                        self.wm_env.representation,
-                        self.history_encoder.cfg.torque_noise_std,
-                        self.history_encoder.cfg.imu_acc_noise_std,
-                    )
-                    with torch.autocast("cuda", torch.bfloat16, enabled=enc_hist.is_cuda):
-                        z_dyn = self.history_encoder(enc_hist, start["enc_valid_mask"]).float().detach()
-                keep_keys = [k for k in start.keys() if k not in ("enc_history", "enc_valid_mask")]
+                    if use_smoothing:
+                        a_hist = start["enc_anchor_histories"]
+                        a_mask = start["enc_anchor_valid_masks"]
+                        a_pres = start["enc_anchor_present"]
+                        B_s, K_s, L_s, D_s = a_hist.shape
+                        noisy_a = add_encoder_sensor_noise(
+                            a_hist.reshape(B_s * K_s, L_s, D_s),
+                            self.wm_env.representation,
+                            cfg_e.torque_noise_std,
+                            cfg_e.imu_acc_noise_std,
+                        )
+                        with torch.autocast("cuda", torch.bfloat16, enabled=noisy_a.is_cuda):
+                            z_all = self.history_encoder(noisy_a, a_mask.reshape(B_s * K_s, L_s)).float().view(B_s, K_s, -1)
+                        w = compute_anchor_smoothing_weights(a_pres, cfg_e.context_smoothing_beta)
+                        z_dyn = (w.unsqueeze(-1) * z_all).sum(dim=1).detach()
+                    else:
+                        enc_hist = add_encoder_sensor_noise(
+                            start["enc_history"],
+                            self.wm_env.representation,
+                            cfg_e.torque_noise_std,
+                            cfg_e.imu_acc_noise_std,
+                        )
+                        with torch.autocast("cuda", torch.bfloat16, enabled=enc_hist.is_cuda):
+                            z_dyn = self.history_encoder(enc_hist, start["enc_valid_mask"]).float().detach()
+                drop_keys = {
+                    "enc_history",
+                    "enc_valid_mask",
+                    "enc_anchor_histories",
+                    "enc_anchor_valid_masks",
+                    "enc_anchor_present",
+                }
+                keep_keys = [k for k in start.keys() if k not in drop_keys]
                 graph_start = start.select(*keep_keys).clone()
                 graph_start["sim_ctx"] = z_dyn
             else:

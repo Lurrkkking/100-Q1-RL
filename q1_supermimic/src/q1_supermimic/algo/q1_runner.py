@@ -14,7 +14,11 @@ from tensordict import TensorDict
 from q1_supermimic.algo.checkpoint import load_full_checkpoint, save_full_checkpoint
 from q1_supermimic.algo.context_provider import ContextProvider, NominalConstantContextProvider
 from q1_supermimic.algo.fleet_replay import FleetReplayBuffer, PROVENANCE_SIM_GT
-from q1_supermimic.algo.history_encoder import HistoryContextEncoder, HistoryEncoderCfg
+from q1_supermimic.algo.history_encoder import (
+    CausalContextSmoother,
+    HistoryContextEncoder,
+    HistoryEncoderCfg,
+)
 from q1_supermimic.algo.q1_learners import (
     Q1ActorCriticLearner,
     Q1PolicyLearnerCfg,
@@ -48,8 +52,13 @@ class Q1TrainCfg:
     context_dim: int = 1
     use_phase_clock_obs: bool = False  # Phase-free standard default
 
-    # Fleet V1 Causal TCN History Context Encoder (toggleable via --encoder.enabled / --encoder.no-enabled)
+    # Fleet V1/V2 Causal TCN History Context Encoder (toggleable via --encoder.enabled / --encoder.no-enabled)
     encoder: HistoryEncoderCfg = field(default_factory=HistoryEncoderCfg)
+    # Fleet-B (Scheme B): when False with encoder.enabled=True, WM (92D) & Critic (73D) still use
+    # 16D z_dyn, while Actor takes ONLY 4x72 proprio + 3D cmd (291D logical, context_dim=0).
+    actor_uses_context: bool = True
+    # Fair paired A/B warm-start: load WM+Encoder+Critic+AMP+Replay+Actor normalizers, reinit Actor weights
+    reinit_actor_on_resume: bool = False
 
     # Network architectures
     dynamics_hidden_dims: tuple[int, ...] = (1024, 1024, 1024)
@@ -126,7 +135,8 @@ class Q1SuperMimicRunner:
             if self.history_encoder is not None
             else self.context_provider.output_dim
         )
-        actor_ctx_dim = self.history_encoder.output_dim if self.history_encoder is not None else 0
+        self._actor_uses_context = bool(self.history_encoder is not None and cfg.actor_uses_context)
+        actor_ctx_dim = self.history_encoder.output_dim if self._actor_uses_context else 0
 
         # 4. World Model Dynamics (reuses vanilla supermimic.models.Dynamics: 54 + 22 + ctx_dim -> 28)
         self.dynamics = Dynamics(
@@ -185,7 +195,7 @@ class Q1SuperMimicRunner:
             history_length=cfg.history_length,
             amp_module=self.amp_module,
             use_phase_clock_obs=cfg.use_phase_clock_obs,
-            actor_uses_context=(self.history_encoder is not None),
+            actor_uses_context=self._actor_uses_context,
         )
 
         # 8. Fleet-ready Replay Buffer (contiguous storage; dynamic 64-frame history windows)
@@ -220,11 +230,23 @@ class Q1SuperMimicRunner:
             device=self.device,
         )
 
-        # Runtime collection trackers (4-frame actor ring + 64-frame encoder ring + sample-and-hold z_dyn)
+        # Runtime collection trackers (4-frame actor ring + 64-frame encoder ring + sample-and-hold/smoothed z_dyn)
         self._sim_history: torch.Tensor | None = None
         self._enc_history: torch.Tensor | None = None
         self._enc_valid_mask: torch.Tensor | None = None
         self._cached_z_dyn: torch.Tensor | None = None
+        self._ctx_smoother: CausalContextSmoother | None = (
+            CausalContextSmoother(
+                self.env.num_envs,
+                self.history_encoder.output_dim,
+                enabled=cfg.encoder.context_smoothing_enabled,
+                beta=cfg.encoder.context_smoothing_beta,
+                num_anchors=cfg.encoder.context_smoothing_num_anchors,
+                device=self.device,
+            )
+            if self.history_encoder is not None
+            else None
+        )
         self._ctx_steps_since_refresh = torch.zeros(self.env.num_envs, dtype=torch.long, device=self.device)
         self._ctx_need_refresh = torch.ones(self.env.num_envs, dtype=torch.bool, device=self.device)
 
@@ -241,7 +263,9 @@ class Q1SuperMimicRunner:
         self._ep_dones = 0
 
         if cfg.resume_from is not None:
-            self.load_checkpoint(Path(cfg.resume_from))
+            ckpt_p = Path(cfg.resume_from)
+            rep_p = ckpt_p.parent / ckpt_p.name.replace("checkpoint_", "replay_")
+            self.load_checkpoint(ckpt_p, replay_path=rep_p if rep_p.exists() else None)
 
     def _build_noisy_enc_frame(self, obs: dict[str, torch.Tensor]) -> torch.Tensor:
         raw = torch.cat([obs["actor"], obs["motor_torque"], obs["imu_accel"]], dim=-1)
@@ -268,6 +292,8 @@ class Q1SuperMimicRunner:
             self._cached_z_dyn = torch.zeros(
                 (self.env.num_envs, self.history_encoder.output_dim), device=self.device
             )
+            if self._ctx_smoother is not None:
+                self._ctx_smoother.reset()
             self._ctx_steps_since_refresh.zero_()
             self._ctx_need_refresh.fill_(True)
 
@@ -295,6 +321,8 @@ class Q1SuperMimicRunner:
                 done_b, torch.zeros_like(self._ctx_steps_since_refresh), self._ctx_steps_since_refresh + 1
             )
             self._ctx_need_refresh = self._ctx_need_refresh | done_b
+            if self._ctx_smoother is not None:
+                self._ctx_smoother.reset(done_b)
 
     def _current_expl_std(self) -> float:
         if self.cfg.expl_noise_decay_iters <= 0:
@@ -339,10 +367,15 @@ class Q1SuperMimicRunner:
                     idx = torch.nonzero(refresh_mask, as_tuple=False).squeeze(-1)
                     with torch.autocast("cuda", torch.bfloat16, enabled=self._enc_history.is_cuda):
                         z_new = self.history_encoder(self._enc_history[idx], self._enc_valid_mask[idx]).float()
-                    self._cached_z_dyn[idx] = z_new
+                    if self._ctx_smoother is not None:
+                        z_eff = self._ctx_smoother.push_and_compute(idx, z_new)
+                    else:
+                        z_eff = z_new
+                    self._cached_z_dyn[idx] = z_eff
                     self._ctx_steps_since_refresh[idx] = 0
                     self._ctx_need_refresh[idx] = False
-                actor_fields["context"] = self._cached_z_dyn
+                if self._actor_uses_context:
+                    actor_fields["context"] = self._cached_z_dyn
 
             actor_td = TensorDict(actor_fields, batch_size=[self.env.num_envs], device=self.device)
 
@@ -428,14 +461,27 @@ class Q1SuperMimicRunner:
         """Run WM (+ TCN Encoder) update, optional AMP Discriminator update, and BPTT Policy update."""
         logs: dict[str, float] = {}
         use_enc = self.history_encoder is not None
+        use_pair = use_enc and float(self.cfg.wm.consistency_loss_weight) > 0.0
+        smooth_k = (
+            max(1, int(self.cfg.encoder.context_smoothing_num_anchors))
+            if (use_enc and self.cfg.encoder.context_smoothing_enabled and self.cfg.encoder.context_smoothing_beta < 1.0)
+            else 1
+        )
+        smooth_int = max(1, int(self.cfg.encoder.context_update_interval_steps))
 
-        # 1. Joint World Model + History Context Encoder supervised update (8-step rollout)
+        # 1. Joint World Model + History Context Encoder supervised update (8-step rollout + optional V2a/V2b)
         wm_batches = [
             self.replay_buffer.sample_wm_batch(
                 rollout_steps=self.cfg.wm.horizon,
                 batch_size=self.cfg.wm.batch_size,
                 enc_history_len=self.cfg.encoder.history_length,
                 include_enc_history=use_enc,
+                include_temporal_pair=use_pair,
+                pair_delta_min=self.cfg.wm.consistency_delta_min,
+                pair_delta_max=self.cfg.wm.consistency_delta_max,
+                cross_cmd_boost=self.cfg.wm.consistency_cross_cmd_boost,
+                smoothing_num_anchors=smooth_k,
+                smoothing_interval_steps=smooth_int,
             )
             for _ in range(self.cfg.wm.num_batches)
         ]
@@ -468,6 +514,8 @@ class Q1SuperMimicRunner:
                     enc_history_len=self.cfg.encoder.history_length,
                     include_enc_history=use_enc,
                     anchor_prob=self.cfg.encoder.policy_anchor_sample_prob,
+                    smoothing_num_anchors=smooth_k,
+                    smoothing_interval_steps=smooth_int,
                 )
                 for _ in range(self.cfg.policy.num_batches)
             ]
@@ -478,7 +526,8 @@ class Q1SuperMimicRunner:
 
         return logs
 
-    def save_checkpoint(self, tag: str = "latest") -> Path:
+    def save_checkpoint(self, tag: str = "latest", save_replay_override: bool | None = None) -> Path:
+        do_save_replay = self.cfg.save_replay if save_replay_override is None else bool(save_replay_override)
         return save_full_checkpoint(
             self.ckpt_dir,
             dynamics=self.dynamics,
@@ -500,7 +549,7 @@ class Q1SuperMimicRunner:
             },
             config=self.cfg,
             replay_buffer=self.replay_buffer,
-            save_replay=self.cfg.save_replay,
+            save_replay=do_save_replay,
             tag=tag,
         )
 
@@ -519,6 +568,7 @@ class Q1SuperMimicRunner:
             amp_optimizer=self.amp_learner.optimizer if self.amp_learner is not None else None,
             replay_buffer=self.replay_buffer,
             replay_path=replay_path,
+            reinit_actor=self.cfg.reinit_actor_on_resume,
             device=self.device,
         )
         self.iteration = int(counters.get("iteration", 0))
@@ -615,11 +665,14 @@ class Q1SuperMimicRunner:
                     if self.cfg.amp.enabled
                     else ""
                 )
-                enc_str = (
-                    f" | zStd={rec.get('Encoder/z_std_mean', 0.0):.3f}"
-                    if self.history_encoder is not None
-                    else ""
-                )
+                enc_str = ""
+                if self.history_encoder is not None:
+                    inv_part = (
+                        f" L_inv={rec.get('Loss/consistency', 0.0):.4f}(dz={rec.get('Encoder/pair_z_l2_diff', 0.0):.2f})"
+                        if self.cfg.wm.consistency_loss_weight > 0.0
+                        else ""
+                    )
+                    enc_str = f" | zStd={rec.get('Encoder/z_std_mean', 0.0):.3f}{inv_part}"
                 print(
                     f"[it {it:4d}/{self.cfg.max_iterations}] "
                     f"steps={self.total_env_steps/1e6:.2f}M ({rec['transitions_per_s']:.0f}/s) | "
@@ -639,7 +692,7 @@ class Q1SuperMimicRunner:
 
             if it % self.cfg.save_interval == 0 or it == self.cfg.max_iterations:
                 self.save_checkpoint("latest")
-                self.save_checkpoint(f"it{it:05d}")
+                self.save_checkpoint(f"it{it:05d}", save_replay_override=False)
 
             if eval_callback is not None and (it % self.cfg.eval_interval == 0 or it == self.cfg.max_iterations):
                 eval_callback(self, it)

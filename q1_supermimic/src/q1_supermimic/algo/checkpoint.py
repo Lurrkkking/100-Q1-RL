@@ -107,12 +107,22 @@ def load_full_checkpoint(
     amp_optimizer: torch.optim.Optimizer | None = None,
     replay_buffer: ReplayBuffer | None = None,
     replay_path: Path | None = None,
+    reinit_actor: bool = False,
     device: str = "cuda:0",
 ) -> dict[str, Any]:
     payload = torch.load(ckpt_path, map_location=device, weights_only=False)
     dynamics.load_state_dict(payload["dynamics"])
     context_provider.load_state_dict(payload["context_provider"])
-    actor.load_state_dict(payload["actor"])
+    if reinit_actor:
+        # Fair paired A/B re-init: keep freshly initialized Actor weights & optimizers,
+        # but copy matched input normalizers (obs_normalizer, cmd_normalizer) from checkpoint.
+        src_actor = payload["actor"]
+        dst_actor = actor.state_dict()
+        for k, v in src_actor.items():
+            if (k.startswith("obs_normalizer.") or k.startswith("cmd_normalizer.")) and k in dst_actor and dst_actor[k].shape == v.shape:
+                dst_actor[k].copy_(v)
+    else:
+        actor.load_state_dict(payload["actor"])
     critic.load_state_dict(payload["critic"])
     if history_encoder is not None and "history_encoder" in payload:
         history_encoder.load_state_dict(payload["history_encoder"])
@@ -120,7 +130,7 @@ def load_full_checkpoint(
     if wm_optimizers is not None and "wm_optimizers" in payload:
         for opt, sd in zip(wm_optimizers, payload["wm_optimizers"], strict=True):
             opt.load_state_dict(sd)
-    if actor_optimizers is not None and "actor_optimizers" in payload:
+    if (not reinit_actor) and actor_optimizers is not None and "actor_optimizers" in payload:
         for opt, sd in zip(actor_optimizers, payload["actor_optimizers"], strict=True):
             opt.load_state_dict(sd)
     if critic_optimizers is not None and "critic_optimizers" in payload:

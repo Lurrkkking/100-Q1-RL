@@ -164,6 +164,195 @@ class FleetReplayBuffer(ReplayBuffer):
         enc_hist = torch.cat([proprio, torque, imu_acc], dim=-1)        # (B, L, 97)
         return enc_hist, valid_mask
 
+    def _gather_smoothed_anchor_histories(
+        self,
+        env_idx: torch.Tensor,
+        query_age: torch.Tensor,
+        enc_history_len: int,
+        num_anchors: int,
+        interval_steps: int,
+        base: int,
+        bad_csum: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Reconstruct ``K`` past in-episode refresh anchor windows for exact V2b causal smoothing.
+
+        For each ``(env_idx[b], query_age[b])``:
+          1. Locates the most recent ``context_refresh_anchor`` within ``[query_age - interval + 1, query_age]``
+             in the same contiguous episode (exact sample-and-hold anchor active at ``query_age``).
+          2. Steps backward by ``0, interval, 2*interval, ..., (K-1)*interval`` within the SAME
+             contiguous episode (zero cross-episode / reset / robot / timestamp leak).
+          3. Gathers clean 64-frame causal encoder histories for all ``K`` anchors so the CURRENT
+             Encoder recomputes ``z_used`` with zero stale Replay latents.
+
+        Returns:
+            - ``anchor_histories``: ``(B, K, L, 97)`` float32
+            - ``anchor_valid_masks``: ``(B, K, L)`` bool
+            - ``anchor_present``: ``(B, K)`` bool (contiguous prefix starting with True at k=0)
+        """
+        B = env_idx.shape[0]
+        K = max(1, int(num_anchors))
+        H = max(1, int(interval_steps))
+        T = self.buffer_size
+        dev = self.device
+
+        # 1. Locate most recent in-episode context_refresh_anchor within lookback [0 .. H-1]
+        lb = torch.arange(H, device=dev)  # [0, 1, ..., H-1], 0 = query_age itself
+        cand_anchor_age = query_age[:, None] - lb[None, :]  # (B, H)
+        cand_in_range = cand_anchor_age >= 0
+        cand_clamped = cand_anchor_age.clamp(min=0)
+        cand_slots = (base + cand_clamped) % T
+        e_exp = env_idx[:, None]
+        # Contiguous from cand_clamped -> query_age iff bad_csum[e, query_age] == bad_csum[e, cand_clamped]
+        q_bad = bad_csum[env_idx, query_age][:, None]  # (B, 1)
+        c_bad = bad_csum[e_exp, cand_clamped]          # (B, H)
+        is_anc = self._storage["context_refresh_anchor"][e_exp, cand_slots] & cand_in_range & (c_bad == q_bad)
+        has_anc = is_anc.any(dim=1)
+        first_offset = is_anc.long().argmax(dim=1)  # smallest lookback offset (most recent anchor)
+        last_anchor_age = torch.where(has_anc, query_age - first_offset, query_age)  # (B,)
+
+        # 2. Past K anchors spaced by H steps backward from last_anchor_age
+        k_steps = torch.arange(K, device=dev) * H  # [0, H, 2H, ..., (K-1)*H]
+        a_ages = last_anchor_age[:, None] - k_steps[None, :]  # (B, K)
+        in_range = a_ages >= 0
+        a_clamped = a_ages.clamp(min=0)
+        la_bad = bad_csum[env_idx, last_anchor_age][:, None]  # (B, 1)
+        ak_bad = bad_csum[e_exp, a_clamped]                   # (B, K)
+        present = in_range & (ak_bad == la_bad)
+        present[:, 0] = True
+        # Enforce strict contiguous prefix [True, ..., True, False, ...]
+        present = torch.cummin(present.int(), dim=1).values.bool()
+
+        # Replace absent anchor ages with last_anchor_age (masked out by weight=0)
+        safe_ages = torch.where(present, a_clamped, last_anchor_age[:, None])  # (B, K)
+        flat_e = env_idx[:, None].expand(B, K).reshape(-1)
+        flat_a = safe_ages.reshape(-1)
+        flat_h, flat_m = self._gather_causal_enc_history(flat_e, flat_a, enc_history_len, base)
+        return (
+            flat_h.view(B, K, enc_history_len, -1),
+            flat_m.view(B, K, enc_history_len),
+            present,
+        )
+
+    def _sample_causal_temporal_pairs(
+        self,
+        env_idx: torch.Tensor,
+        start_age: torch.Tensor,
+        enc_history_len: int,
+        delta_min: int,
+        delta_max: int,
+        base: int,
+        bad_csum: torch.Tensor,
+        cross_cmd_boost: float = 2.0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Strictly backward causal temporal pair sampler for V2a consistency loss (P1.2).
+
+        For each WM anchor ``(env_idx[b], start_age[b])``:
+          - Searches ``Delta in [delta_min, delta_max]`` backward (``prev_age = start_age - Delta``).
+          - Requires BOTH ``H_{start_age}`` and ``H_{prev_age}`` to have FULL ``enc_history_len``
+            valid frames (strictly excluding cold-start histories: ``prev_age >= enc_history_len - 1``).
+          - Requires EVERY transition from ``prev_age - (enc_history_len - 1)`` to ``start_age``
+            to be strictly same-episode, same-robot, done-free, and timestamp-contiguous.
+          - Upweights pairs across different velocity commands (``cross_cmd_boost``) while covering
+            all gait phases.
+          - 100% vectorized, zero host syncs, fixed shapes (CUDA-Graph-safe even when 0 pairs valid).
+        """
+        B = env_idx.shape[0]
+        T = self.buffer_size
+        L = enc_history_len
+        dev = self.device
+
+        d_lo = max(1, int(delta_min))
+        d_hi = max(d_lo, int(delta_max))
+        deltas = torch.arange(d_lo, d_hi + 1, device=dev)  # (D_cand,)
+        prev_ages = start_age[:, None] - deltas[None, :]   # (B, D_cand)
+        earliest_needed = prev_ages - (L - 1)              # (B, D_cand)
+        in_range = earliest_needed >= 0
+        earliest_clamped = earliest_needed.clamp(min=0)
+        e_exp = env_idx[:, None]
+        # Single O(1) prefix-sum check guarantees ZERO breaks across [prev_age-(L-1) .. start_age]
+        s_bad = bad_csum[env_idx, start_age][:, None]
+        e_bad = bad_csum[e_exp, earliest_clamped]
+        valid_cand = in_range & (e_bad == s_bad)           # (B, D_cand)
+
+        pair_valid = valid_cand.any(dim=1)                 # (B,)
+
+        # Optional mild upweighting of cross-command pairs inside the same dynamics/episode
+        weights = valid_cand.float()
+        if cross_cmd_boost > 1.0:
+            s_slot = (base + start_age) % T
+            p_slots = (base + prev_ages.clamp(min=0)) % T
+            cmd_s = self._storage["command"][env_idx, s_slot][:, None, :]  # (B, 1, 3)
+            cmd_p = self._storage["command"][e_exp, p_slots]               # (B, D_cand, 3)
+            diff_cmd = (cmd_p - cmd_s).norm(dim=-1) > 0.05                 # (B, D_cand)
+            weights = torch.where(valid_cand & diff_cmd, weights * float(cross_cmd_boost), weights)
+
+        # Gumbel-max categorical sampling without host sync (falls back safely when all weights=0)
+        gumbel = -torch.log(-torch.log(torch.rand_like(weights).clamp(min=1e-7, max=1.0 - 1e-7)))
+        logits = torch.where(valid_cand, torch.log(weights.clamp(min=1e-8)) + gumbel, torch.full_like(weights, -1e9))
+        chosen_idx = logits.argmax(dim=1)                  # (B,)
+        chosen_delta = deltas[chosen_idx]                  # (B,)
+        chosen_prev_age = torch.where(pair_valid, start_age - chosen_delta, start_age)
+
+        pair_hist, pair_mask = self._gather_causal_enc_history(env_idx, chosen_prev_age, L, base)
+        return pair_hist, pair_mask, pair_valid, torch.where(pair_valid, chosen_delta, torch.zeros_like(chosen_delta))
+
+    def audit_temporal_pair_coverage(
+        self,
+        *,
+        rollout_steps: int = 8,
+        enc_history_len: int = 64,
+        delta_min: int = 64,
+        delta_max: int = 128,
+    ) -> dict[str, float | int]:
+        """Offline P1.2 buffer audit: quantify valid WM starts, valid temporal pairs, and cmd diversity."""
+        E, T, n = self.num_envs, self.buffer_size, self.num_transitions
+        dev = self.device
+        base = self._step if n == T else 0
+        link_ok = self._is_contiguous_transition(base).long()
+        bad_link = 1 - link_ok
+        bad_csum = torch.cat([bad_link.new_zeros(E, 1), bad_link.cumsum(1)], dim=1)  # (E, T+1)
+
+        c = torch.cat([bad_csum, bad_link.new_zeros(E, rollout_steps)], dim=1)
+        ages = torch.arange(T, device=dev)
+        valid_wm = (c[:, rollout_steps : rollout_steps + T] == c[:, :T]) & (ages[None, :] + rollout_steps < n)
+
+        # Count how many valid WM starts have at least one valid full-64-frame pair at delta_min
+        min_needed = enc_history_len - 1 + delta_min
+        prev_earliest = (ages - min_needed).clamp(min=0)
+        has_pair = valid_wm & (ages[None, :] >= min_needed) & (bad_csum[:, :T] == bad_csum[:, prev_earliest])
+
+        # Also estimate exact pair count & cross-command fraction via a large sample
+        n_wm = int(valid_wm.sum().item())
+        n_with_pair = int(has_pair.sum().item())
+        sample_td = self.sample_wm_batch(
+            rollout_steps=rollout_steps,
+            batch_size=min(8192, max(1024, E)),
+            enc_history_len=enc_history_len,
+            include_enc_history=True,
+            include_temporal_pair=True,
+            pair_delta_min=delta_min,
+            pair_delta_max=delta_max,
+        )
+        pv = sample_td["pair_valid"]
+        valid_deltas = sample_td["pair_delta"][pv].float()
+        full_hist_ok = bool(
+            (sample_td["enc_valid_mask"][pv].all() and sample_td["pair_enc_valid_mask"][pv].all()).item()
+        ) if pv.any() else True
+
+        return {
+            "buffer_size": T,
+            "num_envs": E,
+            "num_transitions": n,
+            "valid_wm_starts": n_wm,
+            "valid_wm_starts_with_pair": n_with_pair,
+            "pair_coverage_frac": round(n_with_pair / max(n_wm, 1), 4),
+            "sample_pair_valid_frac": round(float(pv.float().mean().item()), 4),
+            "sample_delta_mean": round(float(valid_deltas.mean().item()), 2) if pv.any() else 0.0,
+            "sample_delta_min": int(valid_deltas.min().item()) if pv.any() else 0,
+            "sample_delta_max": int(valid_deltas.max().item()) if pv.any() else 0,
+            "all_pairs_full_64_valid_no_cold_start": full_hist_ok,
+        }
+
     def sample_wm_batch(
         self,
         *,
@@ -171,6 +360,12 @@ class FleetReplayBuffer(ReplayBuffer):
         batch_size: int,
         enc_history_len: int = 64,
         include_enc_history: bool = True,
+        include_temporal_pair: bool = False,
+        pair_delta_min: int = 64,
+        pair_delta_max: int = 128,
+        cross_cmd_boost: float = 2.0,
+        smoothing_num_anchors: int = 1,
+        smoothing_interval_steps: int = 24,
     ) -> TensorDict:
         """Sample ``batch_size`` valid multi-step WM sequences of length ``rollout_steps + 1``.
 
@@ -181,6 +376,10 @@ class FleetReplayBuffer(ReplayBuffer):
           - When ``include_enc_history=True``:
             - ``enc_history``: ``(B, enc_history_len, 97)`` ending at ``t_0`` (strictly ``<= t_0``)
             - ``enc_valid_mask``: ``(B, enc_history_len)`` bool
+          - When ``include_temporal_pair=True`` (V2a):
+            - ``pair_enc_history``, ``pair_enc_valid_mask``, ``pair_valid``, ``pair_delta``
+          - When ``smoothing_num_anchors > 1`` (V2b):
+            - ``enc_anchor_histories``, ``enc_anchor_valid_masks``, ``enc_anchor_present``
         """
         L_seq = rollout_steps + 1  # e.g., 8 rollout steps -> 9 consecutive frames [0..8]
         B, E, T = batch_size, self.num_envs, self.buffer_size
@@ -193,7 +392,8 @@ class FleetReplayBuffer(ReplayBuffer):
         # are contiguous and a + rollout_steps < n.
         link_ok = self._is_contiguous_transition(base).long()  # (E, T)
         bad_link = 1 - link_ok
-        c = torch.cat([bad_link.new_zeros(E, 1), bad_link.cumsum(1), bad_link.new_zeros(E, rollout_steps)], dim=1)
+        bad_csum = torch.cat([bad_link.new_zeros(E, 1), bad_link.cumsum(1)], dim=1)  # (E, T+1)
+        c = torch.cat([bad_csum, bad_link.new_zeros(E, rollout_steps)], dim=1)
         ages = torch.arange(T, device=dev)
         valid_start = (c[:, rollout_steps : rollout_steps + T] == c[:, :T]) & (ages + rollout_steps < n)
 
@@ -218,6 +418,34 @@ class FleetReplayBuffer(ReplayBuffer):
             enc_hist, enc_mask = self._gather_causal_enc_history(env_idx, start_age, enc_history_len, base)
             fields["enc_history"] = enc_hist
             fields["enc_valid_mask"] = enc_mask
+            if include_temporal_pair:
+                p_hist, p_mask, p_valid, p_delta = self._sample_causal_temporal_pairs(
+                    env_idx,
+                    start_age,
+                    enc_history_len,
+                    pair_delta_min,
+                    pair_delta_max,
+                    base,
+                    bad_csum,
+                    cross_cmd_boost=cross_cmd_boost,
+                )
+                fields["pair_enc_history"] = p_hist
+                fields["pair_enc_valid_mask"] = p_mask
+                fields["pair_valid"] = p_valid
+                fields["pair_delta"] = p_delta
+            if smoothing_num_anchors > 1:
+                a_hists, a_masks, a_present = self._gather_smoothed_anchor_histories(
+                    env_idx,
+                    start_age,
+                    enc_history_len,
+                    smoothing_num_anchors,
+                    smoothing_interval_steps,
+                    base,
+                    bad_csum,
+                )
+                fields["enc_anchor_histories"] = a_hists
+                fields["enc_anchor_valid_masks"] = a_masks
+                fields["enc_anchor_present"] = a_present
         return TensorDict(fields, batch_size=[B], device=dev)
 
     def sample_policy_start(
@@ -228,12 +456,16 @@ class FleetReplayBuffer(ReplayBuffer):
         enc_history_len: int = 64,
         include_enc_history: bool = True,
         anchor_prob: float = 0.85,
+        smoothing_num_anchors: int = 1,
+        smoothing_interval_steps: int = 24,
     ) -> TensorDict:
         """Sample imagination start states, prioritizing true ``context_refresh_anchor`` frames.
 
         Dynamically constructs BOTH:
           - ``sensor_window`` ``(B, actor_history_len, 72)`` + ``pad_mask`` ``(B, actor_history_len)``
           - ``enc_history`` ``(B, enc_history_len, 97)`` + ``enc_valid_mask`` ``(B, enc_history_len)``
+          - When ``smoothing_num_anchors > 1`` (V2b):
+            ``enc_anchor_histories``, ``enc_anchor_valid_masks``, ``enc_anchor_present``
         """
         B, E, T = batch_size, self.num_envs, self.buffer_size
         dev, n = self.device, self.num_transitions
@@ -280,6 +512,22 @@ class FleetReplayBuffer(ReplayBuffer):
         if include_enc_history:
             fields["enc_history"] = full_enc_hist[:, -enc_history_len:, :]
             fields["enc_valid_mask"] = full_valid_mask[:, -enc_history_len:]
+            if smoothing_num_anchors > 1:
+                link_ok = self._is_contiguous_transition(base).long()
+                bad_link = 1 - link_ok
+                bad_csum = torch.cat([bad_link.new_zeros(E, 1), bad_link.cumsum(1)], dim=1)
+                a_hists, a_masks, a_present = self._gather_smoothed_anchor_histories(
+                    env_idx,
+                    start_age,
+                    enc_history_len,
+                    smoothing_num_anchors,
+                    smoothing_interval_steps,
+                    base,
+                    bad_csum,
+                )
+                fields["enc_anchor_histories"] = a_hists
+                fields["enc_anchor_valid_masks"] = a_masks
+                fields["enc_anchor_present"] = a_present
         return TensorDict(fields, batch_size=[B], device=dev)
 
     def sample_amp_pairs(self, batch_size: int) -> TensorDict:

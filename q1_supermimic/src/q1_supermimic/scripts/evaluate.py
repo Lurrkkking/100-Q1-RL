@@ -24,7 +24,11 @@ from supermimic.utils.gencoord_helpers import compute_gencoord_state, decompose_
 from tensordict import TensorDict
 
 from q1_supermimic.algo.context_provider import NominalConstantContextProvider
-from q1_supermimic.algo.history_encoder import HistoryContextEncoder, HistoryEncoderCfg
+from q1_supermimic.algo.history_encoder import (
+    CausalContextSmoother,
+    HistoryContextEncoder,
+    HistoryEncoderCfg,
+)
 from q1_supermimic.algo.q1_models import Q1TaskActor
 from q1_supermimic.amp.amp_features import extract_q1_amp_features_from_full_state
 from q1_supermimic.amp.amp_module import AMPConfig, AMPModule
@@ -104,19 +108,29 @@ def evaluate_policy_and_wm(
     # Clean deterministic actor history (NO observation noise during eval)
     hist = obs["actor"].unsqueeze(1).repeat(1, history_length, 1)
 
-    # Sample-and-hold 64-frame Encoder history & latent buffer
+    # Sample-and-hold (+ optional V2b causal smoothing) 64-frame Encoder history & latent buffer
     use_enc = history_encoder is not None
     enc_len = history_encoder.history_length if history_encoder is not None else 64
     ctx_interval = max(1, history_encoder.cfg.context_update_interval_steps) if history_encoder is not None else 24
     enc_hist = None
     enc_mask = None
     z_dyn = None
+    ctx_smoother = None
+    all_env_ids = torch.arange(num_envs, device=device, dtype=torch.long)
     if use_enc and history_encoder is not None:
         f0 = torch.cat([obs["actor"], obs["motor_torque"], obs["imu_accel"]], dim=-1)
         enc_hist = f0.unsqueeze(1).repeat(1, enc_len, 1)
         enc_mask = torch.zeros((num_envs, enc_len), dtype=torch.bool, device=device)
         enc_mask[:, -1] = True
         z_dyn = torch.zeros((num_envs, history_encoder.output_dim), device=device)
+        ctx_smoother = CausalContextSmoother(
+            num_envs,
+            history_encoder.output_dim,
+            enabled=history_encoder.cfg.context_smoothing_enabled,
+            beta=history_encoder.cfg.context_smoothing_beta,
+            num_anchors=history_encoder.cfg.context_smoothing_num_anchors,
+            device=device,
+        )
 
     alive_mask = torch.ones(num_envs, dtype=torch.bool, device=device)
     surv_steps = torch.zeros(num_envs, dtype=torch.float32, device=device)
@@ -180,7 +194,7 @@ def evaluate_policy_and_wm(
         curr_clock = obs["phase_clock"]
         prev_act = env.last_action.clone()
 
-        # Sample-and-hold Dynamics Context update every `ctx_interval` steps
+        # Sample-and-hold (+ optional V2b smoothing) Dynamics Context update every `ctx_interval` steps
         if use_enc and history_encoder is not None and enc_hist is not None and enc_mask is not None and z_dyn is not None:
             if step_idx % ctx_interval == 0:
                 if override_context is not None:
@@ -194,7 +208,7 @@ def evaluate_policy_and_wm(
                     if context_mode == "shuffled":
                         perm = torch.roll(torch.arange(num_envs, device=device), shifts=envs_per_regime)
                         z_new = z_new[perm]
-                    z_dyn = z_new
+                    z_dyn = ctx_smoother.push_and_compute(all_env_ids, z_new) if ctx_smoother is not None else z_new
 
         td_fields: dict[str, torch.Tensor] = {"history": hist, "command": cmd_tensor}
         if actor.phase_dim > 0:
@@ -211,6 +225,8 @@ def evaluate_policy_and_wm(
                 elif override_context is not None:
                     z_ov = override_context.to(device=device, dtype=torch.float32)
                     rec_z_at_start = z_ov.expand(num_envs, -1).clone() if z_ov.shape[0] == 1 else z_ov.clone()
+                elif ctx_smoother is not None and ctx_smoother.enabled:
+                    rec_z_at_start = z_dyn.clone()
                 else:
                     rec_z_at_start = history_encoder(enc_hist, enc_mask).clone()
             rec_states.append(curr_full.clone())
@@ -272,6 +288,8 @@ def evaluate_policy_and_wm(
             reset_em = torch.zeros_like(enc_mask)
             reset_em[:, -1] = True
             enc_mask = torch.where(done_b.unsqueeze(-1), reset_em, shifted_em)
+            if ctx_smoother is not None:
+                ctx_smoother.reset(done_b)
 
         obs = next_obs
 
@@ -463,18 +481,28 @@ def load_models_for_eval(ckpt_path: Path, device: str = "cuda:0"):
     ctx = NominalConstantContextProvider(int(cfg_d["context_dim"])).to(device)
     ctx.load_state_dict(payload["context_provider"])
 
-    # Optional Fleet V1 History Context Encoder
+    # Optional Fleet V1/V2 History Context Encoder
     history_encoder: HistoryContextEncoder | None = None
     enc_d = cfg_d.get("encoder", {})
     if enc_d.get("enabled", False) and "history_encoder" in payload:
-        enc_kw = dict(enc_d)
+        valid_enc_fields = set(HistoryEncoderCfg.__dataclass_fields__.keys())
+        enc_kw = {k: v for k, v in enc_d.items() if k in valid_enc_fields}
         if "dilations" in enc_kw:
             enc_kw["dilations"] = tuple(enc_kw["dilations"])
         history_encoder = HistoryContextEncoder(HistoryEncoderCfg(**enc_kw)).to(device)
         history_encoder.load_state_dict(payload["history_encoder"])
 
     eff_ctx_dim = history_encoder.output_dim if history_encoder is not None else ctx.output_dim
-    actor_ctx_dim = history_encoder.output_dim if history_encoder is not None else 0
+    hist_len = int(cfg_d["history_length"])
+    # Auto-detect Scheme A (actor_ctx_dim=16) vs Scheme B / No-Encoder (actor_ctx_dim=0)
+    actor_mlp_in = int(payload["actor"]["mlp.0.weight"].shape[1])
+    inferred_actor_ctx = max(0, actor_mlp_in - (hist_len * 72 + 64))
+    actor_uses_ctx_cfg = bool(cfg_d.get("actor_uses_context", True))
+    actor_ctx_dim = (
+        history_encoder.output_dim
+        if (history_encoder is not None and actor_uses_ctx_cfg and inferred_actor_ctx > 0)
+        else inferred_actor_ctx
+    )
 
     dyn = Dynamics(
         representation=rep,
@@ -486,7 +514,6 @@ def load_models_for_eval(ckpt_path: Path, device: str = "cuda:0"):
     ).to(device)
     dyn.load_state_dict(payload["dynamics"])
 
-    hist_len = int(cfg_d["history_length"])
     if "use_phase_clock_obs" in cfg_d:
         use_phase_clock_obs = bool(cfg_d["use_phase_clock_obs"])
     else:

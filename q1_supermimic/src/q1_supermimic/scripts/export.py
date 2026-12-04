@@ -155,6 +155,15 @@ def main() -> None:
         dynamo=False,
     )
 
+    smooth_en = bool(history_encoder is not None and history_encoder.cfg.context_smoothing_enabled)
+    smooth_beta = float(history_encoder.cfg.context_smoothing_beta) if history_encoder is not None else 1.0
+    smooth_k = int(history_encoder.cfg.context_smoothing_num_anchors) if history_encoder is not None else 1
+    if use_ctx:
+        ctx_mode_str = f"smoothed_tcn_k{smooth_k}_b{smooth_beta}" if smooth_en else "sample_and_hold_tcn"
+    elif history_encoder is not None:
+        ctx_mode_str = "scheme_b_wm_only_encoder"
+    else:
+        ctx_mode_str = "none"
     meta = {
         "robot": "q1_22dof",
         "joint_names": json.dumps(list(Q1_CANONICAL_JOINT_NAMES)),
@@ -165,11 +174,15 @@ def main() -> None:
         "proprio_layout": "projected_gravity(3),base_ang_vel(3),joint_pos_rel(22),joint_vel(22),last_action(22)",
         "command_layout": "vx_b,vy_b,wz_b",
         "use_phase_clock_obs": str(use_clock),
+        "actor_uses_context": str(use_ctx),
         "context_dim": str(actor.context_dim),
         "context_update_interval_steps": str(
             history_encoder.cfg.context_update_interval_steps if history_encoder is not None else 0
         ),
-        "context_mode": "sample_and_hold_tcn" if use_ctx else "none",
+        "context_smoothing_enabled": str(smooth_en),
+        "context_smoothing_beta": str(smooth_beta),
+        "context_smoothing_num_anchors": str(smooth_k),
+        "context_mode": ctx_mode_str,
         "policy_hz": str(round(1.0 / env_cfg.step_dt, 1)),
         "counters": json.dumps(counters),
     }
@@ -251,6 +264,9 @@ def main() -> None:
             "use_motor_torque": str(history_encoder.cfg.use_motor_torque),
             "use_imu_accel": str(history_encoder.cfg.use_imu_accel),
             "context_update_interval_steps": str(history_encoder.cfg.context_update_interval_steps),
+            "context_smoothing_enabled": str(smooth_en),
+            "context_smoothing_beta": str(smooth_beta),
+            "context_smoothing_num_anchors": str(smooth_k),
             "policy_hz": str(round(1.0 / env_cfg.step_dt, 1)),
             "receptive_field": str(history_encoder.cfg.receptive_field),
             "counters": json.dumps(counters),

@@ -49,6 +49,14 @@ class HistoryEncoderCfg:
     # Fraction of Actor imagination starts drawn preferentially from context refresh anchors
     policy_anchor_sample_prob: float = 0.85
 
+    # Fleet V2b Consistent Finite-Anchor Causal Context Smoothing (strict train-deploy parity):
+    # When enabled, effective z_used is the reset-initialized exponential weighted average
+    # over the last `context_smoothing_num_anchors` in-episode refresh anchors with weight `beta`
+    # on the newest anchor: z_k = (1-beta)*z_{k-1} + beta*z_raw,k over the K-anchor window.
+    context_smoothing_enabled: bool = False
+    context_smoothing_beta: float = 0.5
+    context_smoothing_num_anchors: int = 4
+
     # Sensor measurement noise (applied identically in real collection & WM/policy history windows)
     torque_noise_std: float = 0.25      # Nm Gaussian noise (~0.7-1.1% of effort limit)
     imu_acc_noise_std: float = 0.15     # m/s^2 Gaussian noise (typical MEMS accelerometer @ 50 Hz)
@@ -212,3 +220,92 @@ class HistoryContextEncoder(nn.Module):
         self.input_normalizer.train()
         self.input_normalizer.update(frame.reshape(-1, self.input_dim))
         self.input_normalizer.eval()
+
+
+def compute_anchor_smoothing_weights(
+    anchor_valid: torch.Tensor,
+    beta: float,
+) -> torch.Tensor:
+    """Exact reset-initialized K-anchor causal EMA weights (CUDA-Graph-safe, zero host sync).
+
+    Args:
+        anchor_valid: ``(..., K)`` bool tensor ordered newest-to-oldest (``k=0`` is newest anchor,
+            always True; valid entries form a contiguous prefix ``[True, ..., True, False, ...]``).
+        beta: New-context weight in ``(0, 1]``. ``beta == 1.0`` recovers raw sample-and-hold.
+
+    Returns:
+        ``(..., K)`` float32 weights summing strictly to ``1.0`` along ``dim=-1``:
+          - For ``m`` valid anchors (``1 <= m <= K``):
+              ``w[k] = beta * (1 - beta)^k`` for ``0 <= k < m - 1``
+              ``w[m - 1] = (1 - beta)^(m - 1)`` (oldest in-window anchor absorbs the tail,
+              matching exact reset initialization ``z_0 = z_raw,0`` for all ``m <= K``)
+              ``w[k] = 0`` for ``k >= m``.
+    """
+    K = anchor_valid.shape[-1]
+    dev = anchor_valid.device
+    b = float(max(1e-6, min(1.0, beta)))
+    idx = torch.arange(K, device=dev, dtype=torch.long)  # [0, 1, ..., K-1]
+    # Count of valid anchors per batch element (clamped >= 1)
+    m_cnt = anchor_valid.long().sum(dim=-1, keepdim=True).clamp(min=1)  # (..., 1)
+    is_oldest = idx == (m_cnt - 1)
+    is_interior = idx < (m_cnt - 1)
+    pow_one_minus_b = (1.0 - b) ** idx.float()  # (K,)
+    w = torch.where(
+        is_interior,
+        b * pow_one_minus_b,
+        torch.where(is_oldest, pow_one_minus_b, torch.zeros_like(pow_one_minus_b)),
+    )
+    return w
+
+
+class CausalContextSmoother:
+    """Exact runtime K-anchor causal context smoother shared by collection, eval, and playback.
+
+    Maintains a per-env FIFO of the last ``K`` raw anchor latents within the current episode
+    (cleared strictly on reset). Matches ``compute_anchor_smoothing_weights`` bit-for-bit so
+    WM training, Policy imagination, real collection, evaluation, and deployment share the exact
+    same effective context semantics.
+    """
+
+    def __init__(
+        self,
+        num_envs: int,
+        latent_dim: int,
+        *,
+        enabled: bool = False,
+        beta: float = 0.5,
+        num_anchors: int = 4,
+        device: str = "cuda:0",
+    ) -> None:
+        self.num_envs = int(num_envs)
+        self.latent_dim = int(latent_dim)
+        self.enabled = bool(enabled) and (float(beta) < 1.0)
+        self.beta = float(beta)
+        self.num_anchors = max(1, int(num_anchors)) if self.enabled else 1
+        self.device = device
+        # Ring ordered newest-at-0: [num_envs, K, D]
+        self._anchor_buf = torch.zeros((self.num_envs, self.num_anchors, self.latent_dim), device=device)
+        self._anchor_valid = torch.zeros((self.num_envs, self.num_anchors), dtype=torch.bool, device=device)
+
+    def reset(self, done_mask: torch.Tensor | None = None) -> None:
+        if done_mask is None:
+            self._anchor_buf.zero_()
+            self._anchor_valid.zero_()
+        else:
+            dm = done_mask.bool()
+            if dm.any():
+                self._anchor_buf[dm] = 0.0
+                self._anchor_valid[dm] = False
+
+    def push_and_compute(self, env_ids: torch.Tensor, z_raw: torch.Tensor) -> torch.Tensor:
+        """Push freshly encoded ``z_raw`` for ``env_ids`` and return smoothed ``z_used``."""
+        if not self.enabled or self.num_anchors == 1:
+            return z_raw
+        # Shift older anchors right by 1, insert newest at slot 0
+        if self.num_anchors > 1:
+            self._anchor_buf[env_ids, 1:] = self._anchor_buf[env_ids, :-1].clone()
+            self._anchor_valid[env_ids, 1:] = self._anchor_valid[env_ids, :-1].clone()
+        self._anchor_buf[env_ids, 0] = z_raw
+        self._anchor_valid[env_ids, 0] = True
+        w = compute_anchor_smoothing_weights(self._anchor_valid[env_ids], self.beta)  # (N, K)
+        return (w.unsqueeze(-1) * self._anchor_buf[env_ids]).sum(dim=1)
