@@ -329,6 +329,7 @@ class FastEncoderCfg:
     input_dim: int = Q1_ENCODER_FRAME_DIM
     latent_dim: int = 8
     channels: int = 48
+    stem_kernel_size: int = 2       # RF = 2 + 2*(1+2+4) = 16 == history_length (exact sequence equivalence!)
     kernel_size: int = 3
     dilations: tuple[int, ...] = (1, 2, 4)
     latent_norm: str = "layernorm"  # "layernorm" (default, non-saturating) or "tanh"
@@ -347,8 +348,8 @@ class FastEncoderCfg:
 
     @property
     def receptive_field(self) -> int:
-        """Exact causal receptive field in frames (stem k + sum of dilated residual blocks)."""
-        rf = self.kernel_size
+        """Exact causal receptive field in frames (stem_k + sum of dilated residual blocks)."""
+        rf = self.stem_kernel_size
         for d in self.dilations:
             rf += (self.kernel_size - 1) * d
         return rf
@@ -391,7 +392,7 @@ class FastContextEncoder(nn.Module):
         self.register_buffer("feature_mask", feat_mask)
 
         c = int(cfg.channels)
-        self.stem = _CausalConv1d(self.input_dim + 1, c, kernel_size=cfg.kernel_size, dilation=1)
+        self.stem = _CausalConv1d(self.input_dim + 1, c, kernel_size=cfg.stem_kernel_size, dilation=1)
         self.stem_norm = _ChannelLayerNorm(c)
         self.blocks = nn.ModuleList(
             [_CausalResBlock(c, kernel_size=cfg.kernel_size, dilation=d) for d in cfg.dilations]

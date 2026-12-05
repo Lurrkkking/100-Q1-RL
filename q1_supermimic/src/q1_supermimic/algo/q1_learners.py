@@ -158,6 +158,8 @@ class Q1WorldModelLearnerCfg(WorldModelLearnerCfg):
     # Calibrated to 0.005 with LayerNorm fast latent so L_fast_pred stays ~1-5% of L_physical
     # (strong direct supervision on LatentDynamics without collapsing FastEncoder).
     fast_pred_loss_weight: float = 0.005
+    # Experimental RF=16 target sequence mode: "independent" (A), "sequence_shared" (B), "split_sequence" (C)
+    fast_target_mode: str = "independent"
 
 
 @dataclass
@@ -246,12 +248,28 @@ class Q1WorldModelLearner:
                 if self.fast_encoder is not None
                 else None
             )
+            self._fast_enc_seq_grad_fn = (
+                torch.compile(self.fast_encoder.forward_sequence, mode="default")
+                if self.fast_encoder is not None
+                else None
+            )
+            self._fast_enc_seq_nograd_fn = (
+                torch.compile(self.fast_encoder.forward_sequence, mode="default")
+                if self.fast_encoder is not None
+                else None
+            )
             self._rollout_v2_fn = torch.compile(self._rollout_impl, mode="default")
             self._rollout_sf_fn = torch.compile(self._rollout_slow_fast_impl, mode="default")
         else:
             self._slow_enc_fn = self.history_encoder
             self._fast_enc_train_fn = self.fast_encoder
             self._fast_enc_tgt_fn = self.fast_encoder
+            self._fast_enc_seq_grad_fn = (
+                self.fast_encoder.forward_sequence if self.fast_encoder is not None else None
+            )
+            self._fast_enc_seq_nograd_fn = (
+                self.fast_encoder.forward_sequence if self.fast_encoder is not None else None
+            )
             self._rollout_v2_fn = self._rollout_impl
             self._rollout_sf_fn = self._rollout_slow_fast_impl
 
@@ -419,25 +437,50 @@ class Q1WorldModelLearner:
                 cfg_f.imu_acc_noise_std,
             )
             fast_seq_mask = td["fast_seq_valid_mask"]
-            # Exact causal unfolding: index m in [0..n_roll] is H^{fast}_{t_0 + m} of shape (B, L_f, 97)
-            fast_windows = noisy_fast_seq.unfold(1, L_f, 1).transpose(-1, -2).contiguous()  # (B, H+1, L_f, 97)
-            fast_masks = fast_seq_mask.unfold(1, L_f, 1).contiguous()                        # (B, H+1, L_f)
-
-            # Initial fast context at t_0 (WITH gradients -> trained by L_physical and rollout consistency!)
-            assert self._fast_enc_train_fn is not None and self._fast_enc_tgt_fn is not None
-            with torch.autocast("cuda", torch.bfloat16, enabled=fast_windows.is_cuda):
-                z_fast_0 = self._fast_enc_train_fn(fast_windows[:, 0], fast_masks[:, 0]).float()
-
-            # Future causal fast context targets at t_0+1 .. t_0+H (STRICT stop-gradient!)
-            B_f = fast_windows.shape[0]
-            D_f = fast_windows.shape[3]
-            tgt_h = fast_windows[:, 1 : 1 + n_roll].reshape(B_f * n_roll, L_f, D_f)
-            tgt_m = fast_masks[:, 1 : 1 + n_roll].reshape(B_f * n_roll, L_f)
-            with torch.no_grad():
-                with torch.autocast("cuda", torch.bfloat16, enabled=tgt_h.is_cuda):
-                    z_fast_targets = (
-                        self._fast_enc_tgt_fn(tgt_h, tgt_m).float().view(B_f, n_roll, -1).detach()
+            ft_mode = str(getattr(self.cfg, "fast_target_mode", "independent"))
+            if ft_mode in ("sequence_shared", "split_sequence"):
+                if cfg_f.receptive_field != L_f:
+                    raise ValueError(
+                        f"fast_target_mode={ft_mode!r} requires exact receptive_field==history_length "
+                        f"(got RF={cfg_f.receptive_field}, L={L_f})"
                     )
+            if ft_mode == "sequence_shared":
+                # Mode B: Single 24-frame causal forward_sequence; z_fast_0 keeps grad, targets strictly detached
+                assert self._fast_enc_seq_grad_fn is not None
+                with torch.autocast("cuda", torch.bfloat16, enabled=noisy_fast_seq.is_cuda):
+                    z_seq = self._fast_enc_seq_grad_fn(noisy_fast_seq, fast_seq_mask).float()
+                z_fast_0 = z_seq[:, L_f - 1]
+                z_fast_targets = z_seq[:, L_f : L_f + n_roll].detach()
+            elif ft_mode == "split_sequence":
+                # Mode C: z_fast_0 independent 16-frame grad forward + no_grad 24-frame causal target sequence
+                assert self._fast_enc_train_fn is not None and self._fast_enc_seq_nograd_fn is not None
+                with torch.autocast("cuda", torch.bfloat16, enabled=noisy_fast_seq.is_cuda):
+                    z_fast_0 = self._fast_enc_train_fn(
+                        noisy_fast_seq[:, :L_f], fast_seq_mask[:, :L_f]
+                    ).float()
+                with torch.no_grad():
+                    with torch.autocast("cuda", torch.bfloat16, enabled=noisy_fast_seq.is_cuda):
+                        z_fast_targets = (
+                            self._fast_enc_seq_nograd_fn(noisy_fast_seq, fast_seq_mask)
+                            .float()[:, L_f : L_f + n_roll]
+                            .detach()
+                        )
+            else:
+                # Mode A (default): Exact independent causal windows
+                fast_windows = noisy_fast_seq.unfold(1, L_f, 1).transpose(-1, -2).contiguous()  # (B, H+1, L_f, 97)
+                fast_masks = fast_seq_mask.unfold(1, L_f, 1).contiguous()                        # (B, H+1, L_f)
+                assert self._fast_enc_train_fn is not None and self._fast_enc_tgt_fn is not None
+                with torch.autocast("cuda", torch.bfloat16, enabled=fast_windows.is_cuda):
+                    z_fast_0 = self._fast_enc_train_fn(fast_windows[:, 0], fast_masks[:, 0]).float()
+                B_f = fast_windows.shape[0]
+                D_f = fast_windows.shape[3]
+                tgt_h = fast_windows[:, 1 : 1 + n_roll].reshape(B_f * n_roll, L_f, D_f)
+                tgt_m = fast_masks[:, 1 : 1 + n_roll].reshape(B_f * n_roll, L_f)
+                with torch.no_grad():
+                    with torch.autocast("cuda", torch.bfloat16, enabled=tgt_h.is_cuda):
+                        z_fast_targets = (
+                            self._fast_enc_tgt_fn(tgt_h, tgt_m).float().view(B_f, n_roll, -1).detach()
+                        )
 
             # Joint recursive rollout of physical state and predicted fast latent (NO teacher forcing!)
             pred_rep, pred_aux, pred_z_fast = self._rollout_slow_fast(
