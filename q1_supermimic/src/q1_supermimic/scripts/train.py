@@ -31,6 +31,8 @@ def main() -> None:
             env_cfg=r.cfg.env,
             history_length=r.cfg.history_length,
             history_encoder=r.history_encoder,
+            fast_encoder=r.fast_encoder,
+            latent_dynamics=r.latent_dynamics,
             amp_module=r.amp_module,
             device=r.device,
             envs_per_regime=4,

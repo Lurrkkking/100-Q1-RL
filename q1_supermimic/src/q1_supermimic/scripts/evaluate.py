@@ -26,10 +26,12 @@ from tensordict import TensorDict
 from q1_supermimic.algo.context_provider import NominalConstantContextProvider
 from q1_supermimic.algo.history_encoder import (
     CausalContextSmoother,
+    FastContextEncoder,
+    FastEncoderCfg,
     HistoryContextEncoder,
     HistoryEncoderCfg,
 )
-from q1_supermimic.algo.q1_models import Q1TaskActor
+from q1_supermimic.algo.q1_models import FastLatentDynamics, FastLatentDynamicsCfg, Q1TaskActor
 from q1_supermimic.amp.amp_features import extract_q1_amp_features_from_full_state
 from q1_supermimic.amp.amp_module import AMPConfig, AMPModule
 from q1_supermimic.env.q1_dr import Q1DRCfg
@@ -61,12 +63,15 @@ def evaluate_policy_and_wm(
     env_cfg: Q1VelocityEnvCfg,
     history_length: int,
     history_encoder: HistoryContextEncoder | None = None,
+    fast_encoder: FastContextEncoder | None = None,
+    latent_dynamics: FastLatentDynamics | None = None,
     amp_module: AMPModule | None = None,
     device: str = "cuda:0",
     envs_per_regime: int = 8,
     eval_steps: int = 400,  # 8.0 s @ 50 Hz
     dr_preset: str | None = None,
     context_mode: Literal["correct", "zero", "shuffled"] = "correct",
+    fast_context_mode: Literal["correct", "zero", "frozen", "shuffled"] = "correct",
     override_context: torch.Tensor | None = None,
     dynamic_cmd_switch: bool = False,
     render_video_path: Path | None = None,
@@ -102,19 +107,27 @@ def evaluate_policy_and_wm(
     dynamics.eval()
     if history_encoder is not None:
         history_encoder.eval()
+    if fast_encoder is not None:
+        fast_encoder.eval()
+    if latent_dynamics is not None:
+        latent_dynamics.eval()
     if amp_module is not None:
         amp_module.eval()
 
     # Clean deterministic actor history (NO observation noise during eval)
     hist = obs["actor"].unsqueeze(1).repeat(1, history_length, 1)
 
-    # Sample-and-hold (+ optional V2b causal smoothing) 64-frame Encoder history & latent buffer
+    # Sample-and-hold (+ optional V2b causal smoothing) 64-frame Slow Encoder + 50 Hz 16-frame Fast Encoder
     use_enc = history_encoder is not None
+    use_fast = fast_encoder is not None
     enc_len = history_encoder.history_length if history_encoder is not None else 64
+    fast_len = fast_encoder.history_length if fast_encoder is not None else 16
     ctx_interval = max(1, history_encoder.cfg.context_update_interval_steps) if history_encoder is not None else 24
     enc_hist = None
     enc_mask = None
     z_dyn = None
+    z_fast: torch.Tensor | None = None
+    z_fast_frozen_ref: torch.Tensor | None = None
     ctx_smoother = None
     all_env_ids = torch.arange(num_envs, device=device, dtype=torch.long)
     if use_enc and history_encoder is not None:
@@ -123,6 +136,8 @@ def evaluate_policy_and_wm(
         enc_mask = torch.zeros((num_envs, enc_len), dtype=torch.bool, device=device)
         enc_mask[:, -1] = True
         z_dyn = torch.zeros((num_envs, history_encoder.output_dim), device=device)
+        if use_fast and fast_encoder is not None:
+            z_fast = torch.zeros((num_envs, fast_encoder.output_dim), device=device)
         ctx_smoother = CausalContextSmoother(
             num_envs,
             history_encoder.output_dim,
@@ -154,6 +169,7 @@ def evaluate_policy_and_wm(
     rec_gait_phase: list[torch.Tensor] = []
     rec_alive: list[torch.Tensor] = []
     rec_z_at_start: torch.Tensor | None = None
+    rec_z_fast_seq: list[torch.Tensor] = []
 
     renderer = None
     mj_data_vis = None
@@ -194,10 +210,10 @@ def evaluate_policy_and_wm(
         curr_clock = obs["phase_clock"]
         prev_act = env.last_action.clone()
 
-        # Sample-and-hold (+ optional V2b smoothing) Dynamics Context update every `ctx_interval` steps
+        # Sample-and-hold Slow Dynamics Context update every `ctx_interval` steps
         if use_enc and history_encoder is not None and enc_hist is not None and enc_mask is not None and z_dyn is not None:
             if step_idx % ctx_interval == 0:
-                if override_context is not None:
+                if override_context is not None and not use_fast:
                     z_dyn = override_context.to(device=device, dtype=torch.float32)
                     if z_dyn.shape[0] == 1:
                         z_dyn = z_dyn.expand(num_envs, -1).contiguous()
@@ -210,11 +226,34 @@ def evaluate_policy_and_wm(
                         z_new = z_new[perm]
                     z_dyn = ctx_smoother.push_and_compute(all_env_ids, z_new) if ctx_smoother is not None else z_new
 
+            # 50 Hz Fast Context update every control step (Fleet V3)
+            if use_fast and fast_encoder is not None:
+                z_fast_raw = fast_encoder(enc_hist[:, -fast_len:, :], enc_mask[:, -fast_len:])
+                if fast_context_mode == "zero":
+                    z_fast = torch.zeros_like(z_fast_raw)
+                elif fast_context_mode == "frozen":
+                    # Freeze fast context at the first steady-state refresh (or step 72 / step 0)
+                    if z_fast_frozen_ref is None or step_idx == min(72, eval_steps // 4):
+                        z_fast_frozen_ref = z_fast_raw.clone()
+                    z_fast = z_fast_frozen_ref
+                elif fast_context_mode == "shuffled":
+                    perm = torch.roll(torch.arange(num_envs, device=device), shifts=envs_per_regime)
+                    z_fast = z_fast_raw[perm]
+                else:
+                    z_fast = z_fast_raw
+
         td_fields: dict[str, torch.Tensor] = {"history": hist, "command": cmd_tensor}
         if actor.phase_dim > 0:
             td_fields["phase_clock"] = curr_clock
         if actor.context_dim > 0 and z_dyn is not None:
-            td_fields["context"] = z_dyn
+            if use_fast and z_fast is not None:
+                if override_context is not None:
+                    z_ov_all = override_context.to(device=device, dtype=torch.float32)
+                    td_fields["context"] = z_ov_all.expand(num_envs, -1).contiguous() if z_ov_all.shape[0] == 1 else z_ov_all
+                else:
+                    td_fields["context"] = torch.cat([z_dyn, z_fast], dim=-1)
+            else:
+                td_fields["context"] = z_dyn
         td = TensorDict(td_fields, batch_size=[num_envs], device=device)
         actions = actor(td)
 
@@ -222,13 +261,16 @@ def evaluate_policy_and_wm(
             if step_idx == wm_rec_start and use_enc and history_encoder is not None and enc_hist is not None and enc_mask is not None:
                 if context_mode == "zero":
                     rec_z_at_start = torch.zeros((num_envs, history_encoder.output_dim), device=device)
-                elif override_context is not None:
+                elif override_context is not None and not use_fast:
                     z_ov = override_context.to(device=device, dtype=torch.float32)
                     rec_z_at_start = z_ov.expand(num_envs, -1).clone() if z_ov.shape[0] == 1 else z_ov.clone()
                 elif ctx_smoother is not None and ctx_smoother.enabled:
                     rec_z_at_start = z_dyn.clone()
                 else:
-                    rec_z_at_start = history_encoder(enc_hist, enc_mask).clone()
+                    rec_z_at_start = z_dyn.clone() if z_dyn is not None else history_encoder(enc_hist, enc_mask).clone()
+            if use_fast and fast_encoder is not None and enc_hist is not None and enc_mask is not None:
+                # Record true 50 Hz fast latent at every step in the WM audit window
+                rec_z_fast_seq.append(fast_encoder(enc_hist[:, -fast_len:, :], enc_mask[:, -fast_len:]).clone())
             rec_states.append(curr_full.clone())
             rec_actions.append(actions.clone())
             rec_prev_actions.append(prev_act.clone())
@@ -356,16 +398,28 @@ def evaluate_policy_and_wm(
             aux = s_v[:, 0, :7]
             rep = gt_rep[:, 0]
             preds = []
+            preds_zf = []
+            use_sf_wm = use_fast and latent_dynamics is not None and len(rec_z_fast_seq) >= 25
+            zf_gt_seq = torch.stack(rec_z_fast_seq, dim=1)[valid_env] if use_sf_wm else None
+            zf_cur = zf_gt_seq[:, 0].clone() if zf_gt_seq is not None else None
             for k in range(24):
-                aux, rep = dynamics(rep, a_v[:, k], aux, ctx_v)
+                if use_sf_wm and latent_dynamics is not None and zf_cur is not None:
+                    ctx_step = torch.cat([ctx_v, zf_cur], dim=-1)
+                    next_aux, next_rep = dynamics(rep, a_v[:, k], aux, ctx_step)
+                    next_zf = latent_dynamics(rep, a_v[:, k], ctx_v, zf_cur)
+                    aux, rep, zf_cur = next_aux, next_rep, next_zf
+                    preds_zf.append(zf_cur)
+                else:
+                    aux, rep = dynamics(rep, a_v[:, k], aux, ctx_v)
                 preds.append(rep)
             pred_seq = torch.stack(preds, dim=1)  # (n_v, 24, 54)
             gt_next = gt_rep[:, 1:25]
+            pred_zf_seq = torch.stack(preds_zf, dim=1) if preds_zf else None
 
             for h in (1, 8, 16, 24):
                 pz, pg, pv, pw, pq, pvj = decompose_rep_state(pred_seq[:, :h])
                 gz, gg, gv, gw, gq, gvj = decompose_rep_state(gt_next[:, :h])
-                wm_audit[f"open_loop_h{h}"] = {
+                entry = {
                     "height_rmse_m": round(float(torch.sqrt(((pz - gz) ** 2).mean()).item()), 5),
                     "ori_g_rmse": round(float(torch.sqrt(((pg - gg) ** 2).mean()).item()), 5),
                     "lin_vel_rmse_mps": round(float(torch.sqrt(((pv - gv) ** 2).mean()).item()), 5),
@@ -373,6 +427,12 @@ def evaluate_policy_and_wm(
                     "joint_pos_rmse_rad": round(float(torch.sqrt(((pq - gq) ** 2).mean()).item()), 5),
                     "joint_vel_rmse_rps": round(float(torch.sqrt(((pvj - gvj) ** 2).mean()).item()), 5),
                 }
+                if pred_zf_seq is not None and zf_gt_seq is not None:
+                    entry["fast_latent_rmse"] = round(
+                        float(torch.sqrt(((pred_zf_seq[:, :h] - zf_gt_seq[:, 1 : 1 + h]) ** 2).mean()).item()),
+                        5,
+                    )
+                wm_audit[f"open_loop_h{h}"] = entry
 
             # Imagined closed-loop reward rate from the same start states
             rep_obj = make_q1_gencoord_representation(
@@ -390,19 +450,21 @@ def evaluate_policy_and_wm(
                 amp_module=amp_module,
                 use_phase_clock_obs=(actor.phase_dim > 0),
                 actor_uses_context=(actor.context_dim > 0),
+                latent_dynamics=latent_dynamics if use_sf_wm else None,
             )
             start_idx = max(0, history_length - 1)
-            start_batch = TensorDict(
-                {
-                    "state": s_v[:, start_idx],
-                    "prev_action": torch.stack(rec_prev_actions, dim=1)[valid_env, start_idx],
-                    "command": cmd_tensor[valid_env],
-                    "gait_phase": torch.stack(rec_gait_phase, dim=1)[valid_env, start_idx],
-                    "sim_ctx": ctx_v,
-                },
-                batch_size=[n_v],
-                device=device,
-            )
+            sb_fields: dict[str, torch.Tensor] = {
+                "state": s_v[:, start_idx],
+                "prev_action": torch.stack(rec_prev_actions, dim=1)[valid_env, start_idx],
+                "command": cmd_tensor[valid_env],
+                "gait_phase": torch.stack(rec_gait_phase, dim=1)[valid_env, start_idx],
+                "sim_ctx": ctx_v,
+            }
+            if use_sf_wm and zf_gt_seq is not None:
+                sb_fields["z_slow"] = ctx_v
+                sb_fields["z_fast"] = zf_gt_seq[:, start_idx]
+                sb_fields["sim_ctx"] = torch.cat([ctx_v, zf_gt_seq[:, start_idx]], dim=-1)
+            start_batch = TensorDict(sb_fields, batch_size=[n_v], device=device)
             if history_length > 1:
                 sw = torch.stack(rec_actor_obs, dim=1)[valid_env, :history_length]
                 start_batch = start_batch.set("sensor_window", sw).set(
@@ -428,6 +490,7 @@ def evaluate_policy_and_wm(
     return {
         "dr_preset": dr_preset or "nominal",
         "context_mode": context_mode,
+        "fast_context_mode": fast_context_mode if use_fast else "none",
         "overall": overall,
         "per_regime": per_regime,
         "wm_open_loop_audit": wm_audit,
@@ -442,20 +505,37 @@ class EvalCliCfg:
     video_path: str | None = None
     dr_preset: str | None = None
     context_mode: Literal["correct", "zero", "shuffled"] = "correct"
+    fast_context_mode: Literal["correct", "zero", "frozen", "shuffled"] = "correct"
     dynamic_cmd_switch: bool = False
     envs_per_regime: int = 8
     eval_steps: int = 400
     device: str = "cuda:0"
 
 
-def load_models_for_eval(ckpt_path: Path, device: str = "cuda:0"):
-    """Load Actor, Dynamics, ContextProvider, optional HistoryContextEncoder & AMPModule."""
+@dataclass
+class EvalModelBundle:
+    """Loaded checkpoint bundle supporting V1, V2, and V3 (Slow-Fast) models."""
+
+    actor: Q1TaskActor
+    dynamics: Dynamics
+    context_provider: NominalConstantContextProvider
+    env_cfg: Q1VelocityEnvCfg
+    history_length: int
+    amp_module: AMPModule | None
+    counters: dict
+    history_encoder: HistoryContextEncoder | None
+    fast_encoder: FastContextEncoder | None = None
+    latent_dynamics: FastLatentDynamics | None = None
+    config: dict | None = None
+
+
+def load_checkpoint_bundle(ckpt_path: Path, device: str = "cuda:0") -> EvalModelBundle:
+    """Load full V1/V2/V3 checkpoint bundle (including optional V3 Fast Encoder & Latent Dynamics)."""
     payload = torch.load(ckpt_path, map_location=device, weights_only=False)
     cfg_d = payload["config"]
     env_d = cfg_d["env"]
 
     rew_dict = dict(env_d["reward"])
-    # Backward compatibility: legacy checkpoints saved before newer reward fields existed
     if "use_gait_phase_reward" not in rew_dict:
         rew_dict["use_gait_phase_reward"] = True
     if "w_torso_vel_align" not in rew_dict:
@@ -486,7 +566,7 @@ def load_models_for_eval(ckpt_path: Path, device: str = "cuda:0"):
     ctx = NominalConstantContextProvider(int(cfg_d["context_dim"])).to(device)
     ctx.load_state_dict(payload["context_provider"])
 
-    # Optional Fleet V1/V2 History Context Encoder
+    # Optional Fleet V1/V2/V3 Slow History Context Encoder
     history_encoder: HistoryContextEncoder | None = None
     enc_d = cfg_d.get("encoder", {})
     if enc_d.get("enabled", False) and "history_encoder" in payload:
@@ -497,14 +577,52 @@ def load_models_for_eval(ckpt_path: Path, device: str = "cuda:0"):
         history_encoder = HistoryContextEncoder(HistoryEncoderCfg(**enc_kw)).to(device)
         history_encoder.load_state_dict(payload["history_encoder"])
 
-    eff_ctx_dim = history_encoder.output_dim if history_encoder is not None else ctx.output_dim
+    # Optional Fleet V3 Fast Context Encoder + Fast Latent Dynamics Head (fail-fast if enabled in cfg but missing weights)
+    fast_encoder: FastContextEncoder | None = None
+    latent_dynamics: FastLatentDynamics | None = None
+    fenc_d = cfg_d.get("fast_encoder", {})
+    if fenc_d.get("enabled", False):
+        if "fast_encoder" not in payload:
+            raise KeyError(f"V3 checkpoint {ckpt_path} has fast_encoder.enabled=True but missing 'fast_encoder' state_dict")
+        valid_fenc_fields = set(FastEncoderCfg.__dataclass_fields__.keys())
+        fenc_kw = {k: v for k, v in fenc_d.items() if k in valid_fenc_fields}
+        if "dilations" in fenc_kw:
+            fenc_kw["dilations"] = tuple(fenc_kw["dilations"])
+        fast_encoder = FastContextEncoder(FastEncoderCfg(**fenc_kw)).to(device)
+        fast_encoder.load_state_dict(payload["fast_encoder"])
+
+    slow_ctx_dim = history_encoder.output_dim if history_encoder is not None else ctx.output_dim
+    fast_ctx_dim = fast_encoder.output_dim if fast_encoder is not None else 0
+    eff_ctx_dim = slow_ctx_dim + fast_ctx_dim
+
+    if fast_encoder is not None:
+        if "latent_dynamics" not in payload:
+            raise KeyError(f"V3 checkpoint {ckpt_path} has fast_encoder.enabled=True but missing 'latent_dynamics' state_dict")
+        ld_d = cfg_d.get("latent_dynamics", {})
+        valid_ld_fields = set(FastLatentDynamicsCfg.__dataclass_fields__.keys())
+        ld_kw = {k: v for k, v in ld_d.items() if k in valid_ld_fields}
+        if "hidden_dims" in ld_kw:
+            ld_kw["hidden_dims"] = tuple(ld_kw["hidden_dims"])
+        ld_cfg = FastLatentDynamicsCfg(**ld_kw)
+        latent_dynamics = FastLatentDynamics(
+            rep_state_dim=rep.rep_state_dim,
+            num_actions=22,
+            slow_ctx_dim=slow_ctx_dim,
+            fast_ctx_dim=fast_ctx_dim,
+            action_scale=tmp_env.action_scale,
+            action_offset=tmp_env.action_offset,
+            hidden_dims=ld_cfg.hidden_dims,
+            latent_bound=ld_cfg.latent_bound,
+            latent_norm=ld_cfg.latent_norm,
+        ).to(device)
+        latent_dynamics.load_state_dict(payload["latent_dynamics"])
+
     hist_len = int(cfg_d["history_length"])
-    # Auto-detect Scheme A (actor_ctx_dim=16) vs Scheme B / No-Encoder (actor_ctx_dim=0)
     actor_mlp_in = int(payload["actor"]["mlp.0.weight"].shape[1])
     inferred_actor_ctx = max(0, actor_mlp_in - (hist_len * 72 + 64))
     actor_uses_ctx_cfg = bool(cfg_d.get("actor_uses_context", True))
     actor_ctx_dim = (
-        history_encoder.output_dim
+        eff_ctx_dim
         if (history_encoder is not None and actor_uses_ctx_cfg and inferred_actor_ctx > 0)
         else inferred_actor_ctx
     )
@@ -544,31 +662,52 @@ def load_models_for_eval(ckpt_path: Path, device: str = "cuda:0"):
         amp_module.load_state_dict(payload["amp_module"])
 
     tmp_env.close()
-    return actor, dyn, ctx, env_cfg, hist_len, amp_module, payload.get("counters", {}), history_encoder
-
-
-def main() -> None:
-    cli = tyro.cli(EvalCliCfg)
-    ckpt = Path(cli.checkpoint)
-    actor, dyn, ctx, env_cfg, hist_len, amp_module, counters, history_encoder = load_models_for_eval(ckpt, cli.device)
-    res = evaluate_policy_and_wm(
+    return EvalModelBundle(
         actor=actor,
         dynamics=dyn,
         context_provider=ctx,
         env_cfg=env_cfg,
         history_length=hist_len,
-        history_encoder=history_encoder,
         amp_module=amp_module,
+        counters=payload.get("counters", {}),
+        history_encoder=history_encoder,
+        fast_encoder=fast_encoder,
+        latent_dynamics=latent_dynamics,
+        config=cfg_d,
+    )
+
+
+def load_models_for_eval(ckpt_path: Path, device: str = "cuda:0"):
+    """Backward-compatible 8-tuple loader for V1/V2 evaluation scripts."""
+    b = load_checkpoint_bundle(ckpt_path, device=device)
+    return b.actor, b.dynamics, b.context_provider, b.env_cfg, b.history_length, b.amp_module, b.counters, b.history_encoder
+
+
+def main() -> None:
+    cli = tyro.cli(EvalCliCfg)
+    ckpt = Path(cli.checkpoint)
+    b = load_checkpoint_bundle(ckpt, cli.device)
+    res = evaluate_policy_and_wm(
+        actor=b.actor,
+        dynamics=b.dynamics,
+        context_provider=b.context_provider,
+        env_cfg=b.env_cfg,
+        history_length=b.history_length,
+        history_encoder=b.history_encoder,
+        fast_encoder=b.fast_encoder,
+        latent_dynamics=b.latent_dynamics,
+        amp_module=b.amp_module,
         device=cli.device,
         envs_per_regime=cli.envs_per_regime,
         eval_steps=cli.eval_steps,
         dr_preset=cli.dr_preset,
         context_mode=cli.context_mode,
+        fast_context_mode=cli.fast_context_mode,
         dynamic_cmd_switch=cli.dynamic_cmd_switch,
         render_video_path=Path(cli.video_path) if cli.video_path else None,
     )
     res["checkpoint"] = str(ckpt)
-    res["counters"] = counters
+    res["counters"] = b.counters
     text = json.dumps(res, indent=2)
     print(text)
     if cli.output_json:

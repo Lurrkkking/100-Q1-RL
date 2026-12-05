@@ -15,7 +15,7 @@ from tensordict import TensorDict
 from q1_supermimic.algo.history_encoder import CausalContextSmoother
 from q1_supermimic.env.q1_dr import Q1DRCfg
 from q1_supermimic.env.q1_velocity_env import Q1VelocityEnv, Q1VelocityEnvCfg
-from q1_supermimic.scripts.evaluate import load_models_for_eval
+from q1_supermimic.scripts.evaluate import load_checkpoint_bundle
 
 
 @dataclass
@@ -34,10 +34,17 @@ class PlayCliCfg:
 @torch.no_grad()
 def main() -> None:
     cli = tyro.cli(PlayCliCfg)
-    actor, _, _, base_cfg, hist_len, _, _, history_encoder = load_models_for_eval(Path(cli.checkpoint), cli.device)
+    b = load_checkpoint_bundle(Path(cli.checkpoint), cli.device)
+    actor = b.actor
+    base_cfg = b.env_cfg
+    hist_len = b.history_length
+    history_encoder = b.history_encoder
+    fast_encoder = b.fast_encoder
     actor.eval()
     if history_encoder is not None:
         history_encoder.eval()
+    if fast_encoder is not None:
+        fast_encoder.eval()
 
     env_cfg = Q1VelocityEnvCfg(
         num_envs=1,
@@ -59,11 +66,14 @@ def main() -> None:
     hist = obs["actor"].unsqueeze(1).repeat(1, hist_len, 1)
 
     use_enc = history_encoder is not None
+    use_fast = fast_encoder is not None
     enc_len = history_encoder.history_length if history_encoder is not None else 64
+    fast_len = fast_encoder.history_length if fast_encoder is not None else 16
     ctx_interval = max(1, history_encoder.cfg.context_update_interval_steps) if history_encoder is not None else 24
     enc_hist = None
     enc_mask = None
     z_dyn = None
+    z_fast = None
     ctx_smoother = None
     env0 = torch.zeros(1, dtype=torch.long, device=cli.device)
     if use_enc and history_encoder is not None:
@@ -91,11 +101,13 @@ def main() -> None:
                 if s % ctx_interval == 0:
                     z_raw = history_encoder(enc_hist, enc_mask)
                     z_dyn = ctx_smoother.push_and_compute(env0, z_raw) if ctx_smoother is not None else z_raw
+                if use_fast and fast_encoder is not None:
+                    z_fast = fast_encoder(enc_hist[:, -fast_len:, :], enc_mask[:, -fast_len:])
             td_f: dict[str, torch.Tensor] = {"history": hist, "command": cmd}
             if actor.phase_dim > 0:
                 td_f["phase_clock"] = obs["phase_clock"]
             if actor.context_dim > 0 and z_dyn is not None:
-                td_f["context"] = z_dyn
+                td_f["context"] = torch.cat([z_dyn, z_fast], dim=-1) if (use_fast and z_fast is not None) else z_dyn
             act = actor(TensorDict(td_f, batch_size=[1], device=cli.device))
             obs, _, term, trunc, _ = env.step(act)
             done_b = (term | trunc).bool()
@@ -147,11 +159,13 @@ def main() -> None:
                 if s % ctx_interval == 0:
                     z_raw = history_encoder(enc_hist, enc_mask)
                     z_dyn = ctx_smoother.push_and_compute(env0, z_raw) if ctx_smoother is not None else z_raw
+                if use_fast and fast_encoder is not None:
+                    z_fast = fast_encoder(enc_hist[:, -fast_len:, :], enc_mask[:, -fast_len:])
             td_f = {"history": hist, "command": cmd}
             if actor.phase_dim > 0:
                 td_f["phase_clock"] = obs["phase_clock"]
             if actor.context_dim > 0 and z_dyn is not None:
-                td_f["context"] = z_dyn
+                td_f["context"] = torch.cat([z_dyn, z_fast], dim=-1) if (use_fast and z_fast is not None) else z_dyn
             act = actor(TensorDict(td_f, batch_size=[1], device=cli.device))
             obs, _, term, trunc, _ = env.step(act)
             done_b = (term | trunc).bool()

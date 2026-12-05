@@ -33,12 +33,37 @@ from supermimic.utils.gencoord_helpers import decompose_rep_state
 from tensordict import TensorDict
 
 from q1_supermimic.algo.history_encoder import (
+    FastContextEncoder,
     HistoryContextEncoder,
     Q1_ENCODER_PROPRIO_DIM,
     Q1_ENCODER_TORQUE_DIM,
     compute_anchor_smoothing_weights,
 )
+from q1_supermimic.algo.q1_models import FastLatentDynamics
 from q1_supermimic.env.task_wm_env import TaskWorldModelEnv
+
+
+def _build_q1_optimizers(
+    modules: list[nn.Module],
+    lr: float,
+    betas: tuple[float, float] = (0.9, 0.999),
+    device: str = "cuda:0",
+) -> list[torch.optim.Optimizer]:
+    """Use upstream SuperMimic Muon+fused-capturable Adam on CUDA; clean CPU fallback for smoke tests."""
+    if str(device).startswith("cuda"):
+        return build_optimizers(modules, lr, betas=betas, device=device)
+    params = [p for m in modules for p in m.parameters()]
+    return [torch.optim.Adam(params, lr=lr, betas=betas)]
+
+
+def _module_grad_norm(module: nn.Module, device: torch.device | str) -> torch.Tensor:
+    """CUDA-graph-safe L2 gradient norm for a module (zero host syncs)."""
+    grads = [p.grad for p in module.parameters() if p.grad is not None]
+    if not grads:
+        return torch.zeros((), device=device)
+    return torch.linalg.vector_norm(
+        torch.stack([torch.linalg.vector_norm(g.detach().float()) for g in grads])
+    )
 
 
 def add_encoder_sensor_noise(
@@ -62,21 +87,26 @@ def add_encoder_sensor_noise(
 
 @dataclass
 class Q1WorldModelLearnerCfg(WorldModelLearnerCfg):
-    """Extends SuperMimic's WorldModelLearnerCfg with explicit base velocity supervision & V2a consistency."""
+    """Extends SuperMimic's WorldModelLearnerCfg with base velocity supervision, V2a consistency, & V3 fast latent prediction."""
 
     # Explicit Bryson-scaled base linear & angular velocity supervision (P3.3):
     supervise_base_vel: bool = True
     nominal_error_lin_vel: float = 0.25
     nominal_error_ang_vel: float = 0.50
 
-    # Fleet V2a Temporal Dynamics Consistency (P1):
-    # L_total = L_WM + consistency_loss_weight * mean((E(H_t) - E(H_{t-Delta}))^2)
-    # Applied strictly to Encoder only (zero gradient into Dynamics), using full-64-frame
-    # same-episode / same-robot backward causal pairs with Delta in [min, max].
+    # Fleet V2a / V3 Slow Temporal Dynamics Consistency:
+    # Applied strictly to Slow Encoder (NEVER to Fast Encoder!).
     consistency_loss_weight: float = 0.0
     consistency_delta_min: int = 64
     consistency_delta_max: int = 128
     consistency_cross_cmd_boost: float = 2.0
+
+    # Fleet V3 Fast Latent Recursive Prediction Loss weight (lambda_fast):
+    # L_total = L_physical + 0.01 * L_slow_inv + fast_pred_loss_weight * L_fast_prediction
+    # Targets are stop-gradient fast encoder outputs on future real causal windows.
+    # Calibrated to 0.005 with LayerNorm fast latent so L_fast_pred stays ~1-5% of L_physical
+    # (strong direct supervision on LatentDynamics without collapsing FastEncoder).
+    fast_pred_loss_weight: float = 0.005
 
 
 @dataclass
@@ -98,7 +128,7 @@ class Q1PolicyLearnerCfg:
 
 
 class Q1WorldModelLearner:
-    """Supervised multi-step GenCoord WM learner (+ optional joint TCN HistoryContextEncoder)."""
+    """Supervised multi-step GenCoord WM learner (+ Slow Encoder + optional V3 Fast Encoder & Latent Dynamics)."""
 
     def __init__(
         self,
@@ -106,22 +136,36 @@ class Q1WorldModelLearner:
         representation: GenCoordRepresentation,
         cfg: WorldModelLearnerCfg,
         history_encoder: HistoryContextEncoder | None = None,
+        fast_encoder: FastContextEncoder | None = None,
+        latent_dynamics: FastLatentDynamics | None = None,
         device: str = "cuda:0",
         use_cuda_graph: bool = True,
     ) -> None:
         self.dynamics = dynamics
         self.representation = representation
         self.history_encoder = history_encoder
+        self.fast_encoder = fast_encoder
+        self.latent_dynamics = latent_dynamics
         self.cfg = cfg
         self.device = device
         self.use_cuda_graph = use_cuda_graph
 
+        if (fast_encoder is None) != (latent_dynamics is None):
+            raise ValueError("fast_encoder and latent_dynamics must both be provided or both be None")
+        if fast_encoder is not None and history_encoder is None:
+            raise ValueError("Fleet V3 Slow-Fast mode requires history_encoder (Slow Encoder) to be enabled")
+
         self._supervise_base_vel = bool(getattr(cfg, "supervise_base_vel", False))
-        self._modules: list[nn.Module] = [dynamics]
+        self._named_modules: dict[str, nn.Module] = {"dynamics": dynamics}
         if history_encoder is not None:
-            self._modules.append(history_encoder)
+            self._named_modules["slow_encoder"] = history_encoder
+        if fast_encoder is not None:
+            self._named_modules["fast_encoder"] = fast_encoder
+        if latent_dynamics is not None:
+            self._named_modules["latent_dynamics"] = latent_dynamics
+        self._modules: list[nn.Module] = list(self._named_modules.values())
         self._all_params = [p for m in self._modules for p in m.parameters()]
-        self.optimizers = build_optimizers(self._modules, cfg.lr, device=device)
+        self.optimizers = _build_q1_optimizers(self._modules, cfg.lr, device=device)
 
         self.loss_group_weights: dict[str, float] = {
             name: 1.0 / getattr(cfg, attr) ** 2
@@ -135,6 +179,10 @@ class Q1WorldModelLearner:
         self._captured_update = CapturedUpdate(self._train_batch, self._graph_state)
 
     @property
+    def slow_fast_enabled(self) -> bool:
+        return self.fast_encoder is not None and self.latent_dynamics is not None
+
+    @property
     def graph_captured(self) -> bool:
         return self._captured_update._graph is not None
 
@@ -142,6 +190,10 @@ class Q1WorldModelLearner:
         mods: list[nn.Module] = [self.dynamics, self.representation]
         if self.history_encoder is not None:
             mods.append(self.history_encoder)
+        if self.fast_encoder is not None:
+            mods.append(self.fast_encoder)
+        if self.latent_dynamics is not None:
+            mods.append(self.latent_dynamics)
         return graph_state(mods, self.optimizers)
 
     def update_normalization(
@@ -153,20 +205,26 @@ class Q1WorldModelLearner:
         rep_states = self.representation.represent(states)
         rep_flat = rep_states.reshape(-1, rep_states.shape[-1])
         act_flat = actions.reshape(-1, actions.shape[-1])
-        normalizers = self.dynamics.normalizers()
+        normalizers = list(self.dynamics.normalizers())
+        if self.latent_dynamics is not None:
+            normalizers.extend(self.latent_dynamics.normalizers())
         for n in normalizers:
             n.train()
         self.dynamics.state_normalizer.update(rep_flat)
         self.dynamics.action_normalizer.update(self.dynamics.proc(act_flat))
+        if self.latent_dynamics is not None:
+            self.latent_dynamics.state_normalizer.update(rep_flat)
+            self.latent_dynamics.action_normalizer.update(self.latent_dynamics.proc(act_flat))
         for n in normalizers:
             n.eval()
         if self.history_encoder is not None and enc_frame is not None:
             self.history_encoder.update_normalization(enc_frame)
+        if self.fast_encoder is not None and enc_frame is not None:
+            self.fast_encoder.update_normalization(enc_frame)
 
     def update(self, data: Iterable[TensorDict]) -> dict[str, torch.Tensor]:
-        self.dynamics.train()
-        if self.history_encoder is not None:
-            self.history_encoder.train()
+        for mod in self._modules:
+            mod.train()
         for p in self._all_params:
             p.requires_grad_(True)
 
@@ -191,6 +249,8 @@ class Q1WorldModelLearner:
                     keys.extend(["pair_enc_history", "pair_enc_valid_mask", "pair_valid"])
                 if use_smoothing and "enc_anchor_histories" in td.keys():
                     keys.extend(["enc_anchor_histories", "enc_anchor_valid_masks", "enc_anchor_present"])
+                if self.slow_fast_enabled and "fast_seq_history" in td.keys():
+                    keys.extend(["fast_seq_history", "fast_seq_valid_mask"])
                 batch_td = td.select(*keys)
             else:
                 batch_td = td.select("state", "action", "sim_ctx")
@@ -202,7 +262,7 @@ class Q1WorldModelLearner:
         return {k: v / n for k, v in totals.items()}
 
     def _encode_effective_context(self, td: TensorDict) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return ``(ctx_effective, z_raw_current)`` for WM rollout & optional V2a consistency."""
+        """Return ``(ctx_effective, z_raw_current)`` for WM rollout & optional V2a/V3 consistency."""
         assert self.history_encoder is not None
         cfg_e = self.history_encoder.cfg
         use_smoothing = (
@@ -226,7 +286,6 @@ class Q1WorldModelLearner:
                 z_all = self.history_encoder(noisy_a, a_mask.reshape(B * K, L)).float().view(B, K, -1)
             w = compute_anchor_smoothing_weights(a_pres, cfg_e.context_smoothing_beta)  # (B, K)
             ctx_eff = (w.unsqueeze(-1) * z_all).sum(dim=1)
-            # If consistency loss is also active, compute raw z at start_age (or anchor 0)
             z_raw = z_all[:, 0]
             return ctx_eff, z_raw
 
@@ -248,13 +307,63 @@ class Q1WorldModelLearner:
 
         z_raw: torch.Tensor | None = None
         if self.history_encoder is not None:
-            ctx, z_raw = self._encode_effective_context(td)
+            ctx_slow, z_raw = self._encode_effective_context(td)
         else:
             raw_ctx = td["sim_ctx"]
-            ctx = raw_ctx[:, 0] if raw_ctx.ndim == 3 else raw_ctx
+            ctx_slow = raw_ctx[:, 0] if raw_ctx.ndim == 3 else raw_ctx
 
         n_roll = min(actions.shape[1], full_states.shape[1] - 1)
-        pred_rep, pred_aux = self._rollout(all_rep[:, 0], actions[:, :n_roll], all_aux[:, 0], ctx)
+        loss_fast_pred = all_rep.new_zeros(())
+        loss_fast_step1 = all_rep.new_zeros(())
+        loss_fast_stepH = all_rep.new_zeros(())
+        z_fast_0: torch.Tensor | None = None
+        z_fast_step_diff = all_rep.new_zeros(())
+        lam_fast = float(getattr(self.cfg, "fast_pred_loss_weight", 0.01))
+
+        if self.slow_fast_enabled:
+            assert self.fast_encoder is not None and self.latent_dynamics is not None
+            cfg_f = self.fast_encoder.cfg
+            L_f = self.fast_encoder.history_length
+            # Add deployable sensor noise ONCE to the contiguous [B, L_f + H, 97] sensor sequence
+            # so overlapping causal windows share identical per-timestep noisy measurements.
+            noisy_fast_seq = add_encoder_sensor_noise(
+                td["fast_seq_history"],
+                self.representation,
+                cfg_f.torque_noise_std,
+                cfg_f.imu_acc_noise_std,
+            )
+            fast_seq_mask = td["fast_seq_valid_mask"]
+            # Exact causal unfolding: index m in [0..n_roll] is H^{fast}_{t_0 + m} of shape (B, L_f, 97)
+            fast_windows = noisy_fast_seq.unfold(1, L_f, 1).transpose(-1, -2).contiguous()  # (B, H+1, L_f, 97)
+            fast_masks = fast_seq_mask.unfold(1, L_f, 1).contiguous()                        # (B, H+1, L_f)
+
+            # Initial fast context at t_0 (WITH gradients -> trained by L_physical and rollout consistency!)
+            with torch.autocast("cuda", torch.bfloat16, enabled=fast_windows.is_cuda):
+                z_fast_0 = self.fast_encoder(fast_windows[:, 0], fast_masks[:, 0]).float()
+
+            # Future causal fast context targets at t_0+1 .. t_0+H (STRICT stop-gradient!)
+            B_f = fast_windows.shape[0]
+            D_f = fast_windows.shape[3]
+            tgt_h = fast_windows[:, 1 : 1 + n_roll].reshape(B_f * n_roll, L_f, D_f)
+            tgt_m = fast_masks[:, 1 : 1 + n_roll].reshape(B_f * n_roll, L_f)
+            with torch.no_grad():
+                with torch.autocast("cuda", torch.bfloat16, enabled=tgt_h.is_cuda):
+                    z_fast_targets = (
+                        self.fast_encoder(tgt_h, tgt_m).float().view(B_f, n_roll, -1).detach()
+                    )
+
+            # Joint recursive rollout of physical state and predicted fast latent (NO teacher forcing!)
+            pred_rep, pred_aux, pred_z_fast = self._rollout_slow_fast(
+                all_rep[:, 0], actions[:, :n_roll], all_aux[:, 0], ctx_slow, z_fast_0
+            )
+            fast_sq_err = (pred_z_fast - z_fast_targets) ** 2
+            loss_fast_pred = fast_sq_err.mean()
+            loss_fast_step1 = fast_sq_err[:, 0].mean().detach()
+            loss_fast_stepH = fast_sq_err[:, -1].mean().detach()
+            z_fast_step_diff = (z_fast_targets[:, 0] - z_fast_0.detach()).norm(dim=-1).mean()
+        else:
+            pred_rep, pred_aux = self._rollout(all_rep[:, 0], actions[:, :n_roll], all_aux[:, 0], ctx_slow)
+
         loss_state, group_mse = self._compute_losses(
             pred_rep, pred_aux, all_rep[:, 1 : 1 + n_roll], all_aux[:, 1 : 1 + n_roll]
         )
@@ -267,7 +376,6 @@ class Q1WorldModelLearner:
 
         if self.history_encoder is not None and lam_inv > 0.0 and "pair_enc_history" in td.keys():
             assert z_raw is not None
-            # If smoothing was active, encode start_age directly so pair (t, t-Delta) is exact
             if "enc_anchor_histories" in td.keys():
                 enc_h_t = add_encoder_sensor_noise(
                     td["enc_history"],
@@ -289,15 +397,28 @@ class Q1WorldModelLearner:
                 z_prev = self.history_encoder(pair_hist, td["pair_enc_valid_mask"]).float()
             p_mask = td["pair_valid"].float()
             denom = p_mask.sum().clamp(min=1.0)
-            # Strictly Encoder-only temporal consistency loss (zero gradient into Dynamics!)
+            # Strictly Slow Encoder temporal consistency loss (zero gradient into Fast Encoder or Dynamics!)
             diff = z_t - z_prev
             per_pair_mse = diff.pow(2).mean(dim=-1)
             loss_inv = (per_pair_mse * p_mask).sum() / denom
             pair_valid_frac = p_mask.mean()
             pair_z_l2 = (diff.detach().norm(dim=-1) * p_mask).sum() / denom
-            total_loss = loss_state + lam_inv * loss_inv
+            total_loss = total_loss + lam_inv * loss_inv
 
-        grad_norm = _optimize_step(self.optimizers, total_loss, self._all_params, max_norm=1.0)
+        if self.slow_fast_enabled:
+            total_loss = total_loss + lam_fast * loss_fast_pred
+
+        # Backward + per-module pre-clip gradient norms + clip + step (100% CUDA-graph-safe)
+        for optimizer in self.optimizers:
+            optimizer.zero_grad(set_to_none=True)
+        total_loss.backward()
+        mod_gnorms = {
+            name: _module_grad_norm(mod, total_loss.device)
+            for name, mod in self._named_modules.items()
+        }
+        grad_norm = torch.nn.utils.clip_grad_norm_(self._all_params, max_norm=1.0)
+        for optimizer in self.optimizers:
+            optimizer.step()
 
         ch_err = self._channel_rmse(pred_rep.detach(), all_rep[:, 1 : 1 + n_roll].detach())
         out: dict[str, torch.Tensor] = {
@@ -306,18 +427,28 @@ class Q1WorldModelLearner:
         }
         if self.history_encoder is not None and lam_inv > 0.0:
             out["Loss/consistency"] = loss_inv.detach()
+            out["Loss/consistency_weighted"] = (lam_inv * loss_inv).detach()
             out["Encoder/pair_valid_frac"] = pair_valid_frac.detach()
             out["Encoder/pair_z_l2_diff"] = pair_z_l2.detach()
+        if self.slow_fast_enabled and z_fast_0 is not None:
+            out["Loss/fast_pred"] = loss_fast_pred.detach()
+            out["Loss/fast_pred_weighted"] = (lam_fast * loss_fast_pred).detach()
+            out["Loss/fast_pred_step1"] = loss_fast_step1
+            out["Loss/fast_pred_stepH"] = loss_fast_stepH
+            out["FastEncoder/z_std_mean"] = z_fast_0.detach().std(dim=0).mean()
+            out["FastEncoder/z_norm_mean"] = z_fast_0.detach().norm(dim=-1).mean()
+            out["FastEncoder/z_step_diff_l2"] = z_fast_step_diff.detach()
         for name, val in zip(self.loss_group_weights.keys(), group_mse.detach(), strict=True):
             out[f"Loss/{name}"] = val
         ch_names = ["height", "ori_g", "lin_vel", "ang_vel", "joint_pos", "joint_vel"]
         for cname, val in zip(ch_names, ch_err, strict=True):
             out[f"WM_RMSE/{cname}"] = val
-        if grad_norm is not None:
-            out["WM/grad_norm"] = grad_norm.detach()
+        out["WM/grad_norm"] = grad_norm.detach()
+        for mname, gn in mod_gnorms.items():
+            out[f"WM/grad_norm_{mname}"] = gn.detach()
         if self.history_encoder is not None:
-            out["Encoder/z_std_mean"] = ctx.detach().std(dim=0).mean()
-            out["Encoder/z_norm_mean"] = ctx.detach().norm(dim=-1).mean()
+            out["Encoder/z_std_mean"] = ctx_slow.detach().std(dim=0).mean()
+            out["Encoder/z_norm_mean"] = ctx_slow.detach().norm(dim=-1).mean()
         return out
 
     def _rollout(
@@ -327,17 +458,51 @@ class Q1WorldModelLearner:
         init_aux: torch.Tensor,
         sim_ctx: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Autoregressive open-loop rollout with fixed ``sim_ctx`` over ``actions``."""
+        """Autoregressive open-loop rollout with fixed ``sim_ctx`` over ``actions`` (V1/V2)."""
         rep, aux = init_rep, init_aux
         preds_rep, preds_aux = [], []
-        # Support both FleetReplayBuffer (states=H+1, actions=H -> H rollout steps)
-        # and legacy ReplayBuffer (states=H, actions=H -> H-1 rollout steps).
         n_steps = actions.shape[1]
         for k in range(n_steps):
             aux, rep = self.dynamics(rep, actions[:, k], aux, sim_ctx)
             preds_rep.append(rep)
             preds_aux.append(aux)
         return torch.stack(preds_rep, dim=1), torch.stack(preds_aux, dim=1)
+
+    def _rollout_slow_fast(
+        self,
+        init_rep: torch.Tensor,
+        actions: torch.Tensor,
+        init_aux: torch.Tensor,
+        z_slow: torch.Tensor,
+        init_z_fast: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Joint recursive open-loop rollout of physical state & predicted fast latent (Fleet V3).
+
+        At every step ``k = 0..H-1``:
+          - ``ctx_k = concat(z_slow, z_fast_k)`` (24D; ``z_slow`` fixed, ``z_fast_k`` predicted)
+          - ``aux_{k+1}, rep_{k+1} = dynamics(rep_k, a_k, aux_k, ctx_k)``
+          - ``z_fast_{k+1} = latent_dynamics(rep_k, a_k, z_slow, z_fast_k)``
+        Both transitions consume the exact same timestep ``(rep_k, a_k, z_slow, z_fast_k)``,
+        with ZERO teacher forcing of future true fast latents.
+        """
+        assert self.latent_dynamics is not None
+        rep, aux, z_fast = init_rep, init_aux, init_z_fast
+        preds_rep, preds_aux, preds_z_fast = [], [], []
+        n_steps = actions.shape[1]
+        for k in range(n_steps):
+            a_k = actions[:, k]
+            ctx_k = torch.cat([z_slow, z_fast], dim=-1)
+            next_aux, next_rep = self.dynamics(rep, a_k, aux, ctx_k)
+            next_z_fast = self.latent_dynamics(rep, a_k, z_slow, z_fast)
+            rep, aux, z_fast = next_rep, next_aux, next_z_fast
+            preds_rep.append(rep)
+            preds_aux.append(aux)
+            preds_z_fast.append(z_fast)
+        return (
+            torch.stack(preds_rep, dim=1),
+            torch.stack(preds_aux, dim=1),
+            torch.stack(preds_z_fast, dim=1),
+        )
 
     def _compute_losses(
         self,
@@ -380,7 +545,7 @@ class Q1WorldModelLearner:
 
 
 class Q1ActorCriticLearner:
-    """BPTT Actor-Critic learner in TaskWorldModelEnv with frozen Encoder/Dynamics/AMP."""
+    """BPTT Actor-Critic learner in TaskWorldModelEnv with frozen Encoders/Dynamics/LatentDynamics/AMP."""
 
     def __init__(
         self,
@@ -389,21 +554,23 @@ class Q1ActorCriticLearner:
         wm_env: TaskWorldModelEnv,
         cfg: Q1PolicyLearnerCfg,
         history_encoder: HistoryContextEncoder | None = None,
+        fast_encoder: FastContextEncoder | None = None,
         device: str = "cuda:0",
     ) -> None:
         self.actor = actor
         self.critic = critic
         self.wm_env = wm_env
         self.history_encoder = history_encoder
+        self.fast_encoder = fast_encoder
         self.cfg = cfg
         self.device = device
 
         self.actor_params = list(self.actor.parameters())
         self.critic_params = list(self.critic.parameters())
-        self.actor_optimizers = build_optimizers(
+        self.actor_optimizers = _build_q1_optimizers(
             [self.actor], cfg.lr, betas=(0.9, cfg.beta2), device=device
         )
-        self.critic_optimizers = build_optimizers(
+        self.critic_optimizers = _build_q1_optimizers(
             [self.critic], cfg.critic_lr, device=device
         )
         self._v_max = self.wm_env.max_step_reward / (1.0 - cfg.gamma)
@@ -421,14 +588,21 @@ class Q1ActorCriticLearner:
         self.actor.train()
         for p in self.actor_params:
             p.requires_grad_(True)
-        # Strictly freeze HistoryContextEncoder, Dynamics, Representation, and AMP Discriminator
-        # so Actor BPTT NEVER updates any of them while preserving differentiable input gradients.
+        # Strictly freeze Slow Encoder, Fast Encoder, Physical Dynamics, Fast Latent Dynamics,
+        # Representation, and AMP Discriminator so Actor BPTT NEVER updates any of them
+        # while preserving complete differentiable input gradients through both transitions!
         for module in (self.wm_env.dynamics, self.wm_env.representation):
             module.eval()
             module.requires_grad_(False)
+        if self.wm_env.latent_dynamics is not None:
+            self.wm_env.latent_dynamics.eval()
+            self.wm_env.latent_dynamics.requires_grad_(False)
         if self.history_encoder is not None:
             self.history_encoder.eval()
             self.history_encoder.requires_grad_(False)
+        if self.fast_encoder is not None:
+            self.fast_encoder.eval()
+            self.fast_encoder.requires_grad_(False)
         if self.wm_env.amp_enabled and self.wm_env.amp_module is not None:
             self.wm_env.amp_module.discriminator.eval()
             self.wm_env.amp_module.discriminator.requires_grad_(False)
@@ -438,7 +612,7 @@ class Q1ActorCriticLearner:
         n = 0
         for start in starts:
             n += 1
-            # Recompute fresh detached z_dyn from raw Replay history using current Encoder
+            # Recompute fresh detached z_slow (+ z_fast in V3) from raw Replay history using current Encoders
             if self.history_encoder is not None and "enc_history" in start.keys():
                 cfg_e = self.history_encoder.cfg
                 use_smoothing = (
@@ -462,7 +636,7 @@ class Q1ActorCriticLearner:
                         with torch.autocast("cuda", torch.bfloat16, enabled=noisy_a.is_cuda):
                             z_all = self.history_encoder(noisy_a, a_mask.reshape(B_s * K_s, L_s)).float().view(B_s, K_s, -1)
                         w = compute_anchor_smoothing_weights(a_pres, cfg_e.context_smoothing_beta)
-                        z_dyn = (w.unsqueeze(-1) * z_all).sum(dim=1).detach()
+                        z_slow = (w.unsqueeze(-1) * z_all).sum(dim=1).detach()
                     else:
                         enc_hist = add_encoder_sensor_noise(
                             start["enc_history"],
@@ -471,17 +645,37 @@ class Q1ActorCriticLearner:
                             cfg_e.imu_acc_noise_std,
                         )
                         with torch.autocast("cuda", torch.bfloat16, enabled=enc_hist.is_cuda):
-                            z_dyn = self.history_encoder(enc_hist, start["enc_valid_mask"]).float().detach()
+                            z_slow = self.history_encoder(enc_hist, start["enc_valid_mask"]).float().detach()
+
+                    z_fast: torch.Tensor | None = None
+                    if self.fast_encoder is not None and "fast_enc_history" in start.keys():
+                        cfg_f = self.fast_encoder.cfg
+                        fast_hist = add_encoder_sensor_noise(
+                            start["fast_enc_history"],
+                            self.wm_env.representation,
+                            cfg_f.torque_noise_std,
+                            cfg_f.imu_acc_noise_std,
+                        )
+                        with torch.autocast("cuda", torch.bfloat16, enabled=fast_hist.is_cuda):
+                            z_fast = self.fast_encoder(fast_hist, start["fast_enc_valid_mask"]).float().detach()
+
                 drop_keys = {
                     "enc_history",
                     "enc_valid_mask",
                     "enc_anchor_histories",
                     "enc_anchor_valid_masks",
                     "enc_anchor_present",
+                    "fast_enc_history",
+                    "fast_enc_valid_mask",
                 }
                 keep_keys = [k for k in start.keys() if k not in drop_keys]
                 graph_start = start.select(*keep_keys).clone()
-                graph_start["sim_ctx"] = z_dyn
+                if z_fast is not None:
+                    graph_start["z_slow"] = z_slow
+                    graph_start["z_fast"] = z_fast
+                    graph_start["sim_ctx"] = torch.cat([z_slow, z_fast], dim=-1)
+                else:
+                    graph_start["sim_ctx"] = z_slow
             else:
                 graph_start = start
 
@@ -590,6 +784,8 @@ class Q1ActorCriticLearner:
             self.wm_env.dynamics,
             self.wm_env.representation,
         ]
+        if self.wm_env.latent_dynamics is not None:
+            modules.append(self.wm_env.latent_dynamics)
         if self.wm_env.amp_enabled and self.wm_env.amp_module is not None:
             modules.append(self.wm_env.amp_module)
         opts = [*self.actor_optimizers, *self.critic_optimizers]

@@ -6,6 +6,8 @@ Outputs smoothly bounded 22-DoF actions ``action_bound * tanh(raw / action_bound
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 import torch.nn as nn
 from supermimic.models import _CudaGraphNormalization, build_mlp
@@ -95,3 +97,95 @@ def build_q1_critic(
 ) -> nn.Sequential:
     """Privileged value network consuming ``[rep_state, command, (optional phase_clock), context]``."""
     return build_mlp(rep_state_dim + cmd_dim + phase_dim + context_dim, hidden_dims, output_dim=1)
+
+
+@dataclass
+class FastLatentDynamicsCfg:
+    """Configuration for the Fleet V3 Fast Latent Dynamics Head (100 -> 128 -> 128 -> 8)."""
+
+    hidden_dims: tuple[int, ...] = (128, 128)
+    latent_norm: str = "layernorm"  # matches FastContextEncoder ("layernorm" or "tanh")
+    latent_bound: float = 4.0       # used only when latent_norm == "tanh"
+
+
+class FastLatentDynamics(nn.Module):
+    """Differentiable Fast Latent Dynamics transition model for Fleet V3.
+
+    Predicts next fast context ``z_fast_{t+1} [B, 8]`` from the EXACT same timestep
+    inputs as Physical Dynamics:
+      ``[state_norm(rep_state_t: 54), action_norm(proc(a_t): 22), z_slow(16), z_fast_t(8)]`` = 100D.
+
+    Architecture: ``100 -> 128 (LN+GELU) -> 128 (LN+GELU) -> 8`` + matched output normalization
+    (parameter-free ``LayerNorm(8)`` by default, matching ``FastContextEncoder`` with zero
+    tanh corner saturation and guaranteed rollout boundedness in ``[-2.65, 2.65]``).
+    Uses in-place ``_CudaGraphNormalization`` so both WM and BPTT Policy CUDA graphs stay safe.
+    Only used during WM training & imagination; not required on real robot inference.
+    """
+
+    def __init__(
+        self,
+        rep_state_dim: int,
+        num_actions: int,
+        slow_ctx_dim: int,
+        fast_ctx_dim: int,
+        action_scale: torch.Tensor,
+        action_offset: torch.Tensor,
+        hidden_dims: tuple[int, ...] = (128, 128),
+        latent_bound: float = 4.0,
+        latent_norm: str = "layernorm",
+    ) -> None:
+        super().__init__()
+        self.rep_state_dim = int(rep_state_dim)
+        self.num_actions = int(num_actions)
+        self.slow_ctx_dim = int(slow_ctx_dim)
+        self.fast_ctx_dim = int(fast_ctx_dim)
+        self.input_dim = self.rep_state_dim + self.num_actions + self.slow_ctx_dim + self.fast_ctx_dim
+        self.latent_norm = str(latent_norm)
+        self.latent_bound = float(latent_bound)
+
+        self.register_buffer("action_scale", action_scale.clone())
+        self.register_buffer("action_offset", action_offset.clone())
+
+        self.state_normalizer = _CudaGraphNormalization(self.rep_state_dim)
+        self.action_normalizer = _CudaGraphNormalization(self.num_actions)
+
+        self.mlp = build_mlp(
+            self.input_dim,
+            hidden_dims,
+            output_dim=self.fast_ctx_dim,
+        )
+        self.output_norm: nn.LayerNorm | None = (
+            nn.LayerNorm(self.fast_ctx_dim, elementwise_affine=False)
+            if self.latent_norm == "layernorm"
+            else None
+        )
+        if self.latent_norm == "tanh":
+            last = self.mlp[-1]
+            assert isinstance(last, nn.Linear)
+            nn.init.uniform_(last.weight, -0.05, 0.05)
+            nn.init.zeros_(last.bias)
+
+    def proc(self, action: torch.Tensor) -> torch.Tensor:
+        """Map raw policy output to joint target scale (identical to ``Dynamics.proc``)."""
+        return action * self.action_scale + self.action_offset
+
+    def forward(
+        self,
+        rep_state: torch.Tensor,
+        action: torch.Tensor,
+        z_slow: torch.Tensor,
+        z_fast: torch.Tensor,
+    ) -> torch.Tensor:
+        state_norm = self.state_normalizer(rep_state)
+        action_norm = self.action_normalizer(self.proc(action))
+        x = torch.cat([state_norm, action_norm, z_slow, z_fast], dim=-1)
+        with torch.autocast("cuda", torch.bfloat16, enabled=x.is_cuda):
+            raw = self.mlp(x).float()
+        if self.output_norm is not None:
+            return self.output_norm(raw)
+        if self.latent_bound > 0.0:
+            return self.latent_bound * torch.tanh(raw / self.latent_bound)
+        return raw
+
+    def normalizers(self) -> list[_CudaGraphNormalization]:
+        return [self.state_normalizer, self.action_normalizer]

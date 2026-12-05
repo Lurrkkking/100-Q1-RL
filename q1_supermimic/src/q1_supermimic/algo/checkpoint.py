@@ -28,6 +28,8 @@ def save_full_checkpoint(
     actor_optimizers: list[torch.optim.Optimizer],
     critic_optimizers: list[torch.optim.Optimizer],
     history_encoder: torch.nn.Module | None = None,
+    fast_encoder: torch.nn.Module | None = None,
+    latent_dynamics: torch.nn.Module | None = None,
     amp_module: torch.nn.Module | None = None,
     amp_optimizer: torch.optim.Optimizer | None = None,
     counters: dict[str, Any] | None = None,
@@ -50,6 +52,10 @@ def save_full_checkpoint(
     }
     if history_encoder is not None:
         payload["history_encoder"] = history_encoder.state_dict()
+    if fast_encoder is not None:
+        payload["fast_encoder"] = fast_encoder.state_dict()
+    if latent_dynamics is not None:
+        payload["latent_dynamics"] = latent_dynamics.state_dict()
     if amp_module is not None:
         payload["amp_module"] = amp_module.state_dict()
     if amp_optimizer is not None:
@@ -68,6 +74,12 @@ def save_full_checkpoint(
     if history_encoder is not None:
         wm_bundle["history_encoder"] = payload["history_encoder"]
         torch.save(payload["history_encoder"], ckpt_dir / f"encoder_{tag}.pt")
+    if fast_encoder is not None:
+        wm_bundle["fast_encoder"] = payload["fast_encoder"]
+        torch.save(payload["fast_encoder"], ckpt_dir / f"fast_encoder_{tag}.pt")
+    if latent_dynamics is not None:
+        wm_bundle["latent_dynamics"] = payload["latent_dynamics"]
+        torch.save(payload["latent_dynamics"], ckpt_dir / f"latent_dynamics_{tag}.pt")
     torch.save(wm_bundle, ckpt_dir / f"world_model_{tag}.pt")
     torch.save(payload["actor"], ckpt_dir / f"actor_{tag}.pt")
     torch.save(payload["critic"], ckpt_dir / f"critic_{tag}.pt")
@@ -103,6 +115,8 @@ def load_full_checkpoint(
     actor_optimizers: list[torch.optim.Optimizer] | None = None,
     critic_optimizers: list[torch.optim.Optimizer] | None = None,
     history_encoder: torch.nn.Module | None = None,
+    fast_encoder: torch.nn.Module | None = None,
+    latent_dynamics: torch.nn.Module | None = None,
     amp_module: torch.nn.Module | None = None,
     amp_optimizer: torch.optim.Optimizer | None = None,
     replay_buffer: ReplayBuffer | None = None,
@@ -124,8 +138,18 @@ def load_full_checkpoint(
     else:
         actor.load_state_dict(payload["actor"])
     critic.load_state_dict(payload["critic"])
-    if history_encoder is not None and "history_encoder" in payload:
+    if history_encoder is not None:
+        if "history_encoder" not in payload:
+            raise KeyError(f"Checkpoint {ckpt_path} is missing required 'history_encoder' weights")
         history_encoder.load_state_dict(payload["history_encoder"])
+    if fast_encoder is not None:
+        if "fast_encoder" not in payload:
+            raise KeyError(f"Checkpoint {ckpt_path} is missing required 'fast_encoder' weights (V3 fail-fast)")
+        fast_encoder.load_state_dict(payload["fast_encoder"])
+    if latent_dynamics is not None:
+        if "latent_dynamics" not in payload:
+            raise KeyError(f"Checkpoint {ckpt_path} is missing required 'latent_dynamics' weights (V3 fail-fast)")
+        latent_dynamics.load_state_dict(payload["latent_dynamics"])
 
     if wm_optimizers is not None and "wm_optimizers" in payload:
         for opt, sd in zip(wm_optimizers, payload["wm_optimizers"], strict=True):

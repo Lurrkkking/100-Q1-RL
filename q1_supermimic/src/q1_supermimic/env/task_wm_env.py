@@ -25,11 +25,21 @@ from q1_supermimic.env.task_reward import (
 )
 
 if TYPE_CHECKING:
+    from q1_supermimic.algo.q1_models import FastLatentDynamics
     from q1_supermimic.amp.amp_module import AMPModule
 
 
 class TaskWorldModelEnv:
-    """Differentiable world-model rollout environment for Q1 velocity tracking."""
+    """Differentiable world-model rollout environment for Q1 velocity tracking.
+
+    Supports both:
+      - Fleet V1/V2 fixed-context rollouts (``latent_dynamics=None``), and
+      - Fleet V3 Slow-Fast rollouts (``latent_dynamics`` provided): ``z_slow`` stays fixed
+        over the imagined rollout while ``z_fast`` is recursively predicted by
+        ``latent_dynamics(rep_t, a_t, z_slow, z_fast_t)`` at the EXACT same timestep as
+        ``dynamics(rep_t, a_t, aux_t, concat(z_slow, z_fast_t))``, preserving the complete
+        differentiable BPTT gradient graph through both transitions.
+    """
 
     def __init__(
         self,
@@ -44,8 +54,10 @@ class TaskWorldModelEnv:
         amp_module: AMPModule | None = None,
         use_phase_clock_obs: bool = False,
         actor_uses_context: bool = False,
+        latent_dynamics: FastLatentDynamics | None = None,
     ) -> None:
         self.dynamics = dynamics
+        self.latent_dynamics = latent_dynamics
         self.representation = representation
         self.fk = fk
         self.default_joint_pos = default_joint_pos
@@ -57,6 +69,8 @@ class TaskWorldModelEnv:
         self.use_phase_clock_obs = bool(use_phase_clock_obs)
         self.actor_uses_context = bool(actor_uses_context)
         self.dt = representation.dt
+        self.z_slow: torch.Tensor | None = None
+        self.z_fast: torch.Tensor | None = None
 
         # Analytically calibrated per-step reward upper bound (task + optional AMP)
         self.max_task_step_reward = reward_cfg.max_step_reward(self.dt)
@@ -71,6 +85,10 @@ class TaskWorldModelEnv:
     def amp_enabled(self) -> bool:
         return self.amp_module is not None and self.amp_module.cfg.enabled
 
+    @property
+    def slow_fast_enabled(self) -> bool:
+        return self.latent_dynamics is not None
+
     def reset(self, batch: TensorDict) -> TensorDict:
         """Reset imagination state, command, context, and proprio history from replay batch."""
         full_states = batch["state"]
@@ -78,7 +96,14 @@ class TaskWorldModelEnv:
         self.rep_state = self.representation.represent(full_states).detach()
         self.joint_state = self.representation.joint_state(self.rep_state)
         self.last_actions = batch["prev_action"].detach()
-        self.sim_ctx = batch["sim_ctx"].detach()
+        if self.latent_dynamics is not None:
+            self.z_slow = batch["z_slow"].detach()
+            self.z_fast = batch["z_fast"].detach()
+            self.sim_ctx = torch.cat([self.z_slow, self.z_fast], dim=-1)
+        else:
+            self.z_slow = None
+            self.z_fast = None
+            self.sim_ctx = batch["sim_ctx"].detach()
         self.commands = batch["command"].detach()
         if "gait_phase" in batch.keys():
             self.gait_phase = batch["gait_phase"].detach()
@@ -104,9 +129,24 @@ class TaskWorldModelEnv:
 
         Returns ``(next_obs, total_reward, term_prob, task_reward, amp_reward)``.
         """
-        self.aux_state, self.rep_state = self.dynamics(
-            self.rep_state, actions, self.aux_state, self.sim_ctx
-        )
+        if self.latent_dynamics is not None:
+            assert self.z_slow is not None and self.z_fast is not None
+            rep_curr = self.rep_state
+            aux_curr = self.aux_state
+            z_fast_curr = self.z_fast
+            ctx_curr = torch.cat([self.z_slow, z_fast_curr], dim=-1)
+            # Both transitions MUST consume the exact same timestep (rep_curr, actions, z_slow, z_fast_curr)
+            next_aux, next_rep = self.dynamics(rep_curr, actions, aux_curr, ctx_curr)
+            next_z_fast = self.latent_dynamics(rep_curr, actions, self.z_slow, z_fast_curr)
+            self.aux_state = next_aux
+            self.rep_state = next_rep
+            # Preserve complete BPTT gradient path (NEVER detach predicted z_fast!)
+            self.z_fast = next_z_fast
+            self.sim_ctx = torch.cat([self.z_slow, self.z_fast], dim=-1)
+        else:
+            self.aux_state, self.rep_state = self.dynamics(
+                self.rep_state, actions, self.aux_state, self.sim_ctx
+            )
         self.joint_state = self.representation.joint_state(self.rep_state)
 
         # Single differentiable FK pass shared by task reward and AMP features

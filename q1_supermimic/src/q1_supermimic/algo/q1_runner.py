@@ -16,6 +16,8 @@ from q1_supermimic.algo.context_provider import ContextProvider, NominalConstant
 from q1_supermimic.algo.fleet_replay import FleetReplayBuffer, PROVENANCE_SIM_GT
 from q1_supermimic.algo.history_encoder import (
     CausalContextSmoother,
+    FastContextEncoder,
+    FastEncoderCfg,
     HistoryContextEncoder,
     HistoryEncoderCfg,
 )
@@ -26,7 +28,12 @@ from q1_supermimic.algo.q1_learners import (
     Q1WorldModelLearnerCfg,
     add_encoder_sensor_noise,
 )
-from q1_supermimic.algo.q1_models import Q1TaskActor, build_q1_critic
+from q1_supermimic.algo.q1_models import (
+    FastLatentDynamics,
+    FastLatentDynamicsCfg,
+    Q1TaskActor,
+    build_q1_critic,
+)
 from q1_supermimic.amp.amp_dataset import Q1AMPDataset
 from q1_supermimic.amp.amp_features import extract_q1_amp_features_from_full_state
 from q1_supermimic.amp.amp_module import AMPConfig, AMPLearner, AMPModule
@@ -52,10 +59,16 @@ class Q1TrainCfg:
     context_dim: int = 1
     use_phase_clock_obs: bool = False  # Phase-free standard default
 
-    # Fleet V1/V2 Causal TCN History Context Encoder (toggleable via --encoder.enabled / --encoder.no-enabled)
+    # Fleet V1/V2/V3 Causal TCN Slow History Context Encoder (24-step S&H, 64->16D)
     encoder: HistoryEncoderCfg = field(default_factory=HistoryEncoderCfg)
-    # Fleet-B (Scheme B): when False with encoder.enabled=True, WM (92D) & Critic (73D) still use
-    # 16D z_dyn, while Actor takes ONLY 4x72 proprio + 3D cmd (291D logical, context_dim=0).
+    # Fleet V3 Lightweight 50 Hz Causal TCN Fast Context Encoder (16->8D) + Latent Dynamics (100->128->128->8)
+    fast_encoder: FastEncoderCfg = field(default_factory=FastEncoderCfg)
+    latent_dynamics: FastLatentDynamicsCfg = field(default_factory=FastLatentDynamicsCfg)
+    # Explicit Slow S&H anchor alignment toggle (None -> True when fast_encoder.enabled else False;
+    # resolved explicitly into config.json so V2a vs V3 differences are always auditable).
+    align_slow_anchor: bool | None = None
+    # Fleet-B (Scheme B): when False with encoder.enabled=True, WM & Critic still use
+    # context while Actor takes ONLY 4x72 proprio + 3D cmd (context_dim=0).
     actor_uses_context: bool = True
     # Fair paired A/B warm-start: load WM+Encoder+Critic+AMP+Replay+Actor normalizers, reinit Actor weights
     reinit_actor_on_resume: bool = False
@@ -130,15 +143,26 @@ class Q1SuperMimicRunner:
         self.history_encoder: HistoryContextEncoder | None = (
             HistoryContextEncoder(cfg.encoder).to(self.device) if cfg.encoder.enabled else None
         )
-        effective_ctx_dim = (
+        if cfg.fast_encoder.enabled and self.history_encoder is None:
+            raise ValueError("Fleet V3 fast_encoder.enabled=True requires encoder.enabled=True (Slow Encoder)")
+        self.fast_encoder: FastContextEncoder | None = (
+            FastContextEncoder(cfg.fast_encoder).to(self.device) if cfg.fast_encoder.enabled else None
+        )
+        # Resolve explicit align_slow_anchor boolean into config so config.json always records it
+        if cfg.align_slow_anchor is None:
+            cfg.align_slow_anchor = bool(cfg.fast_encoder.enabled)
+        self._align_slow_anchor = bool(cfg.align_slow_anchor)
+        slow_ctx_dim = (
             self.history_encoder.output_dim
             if self.history_encoder is not None
             else self.context_provider.output_dim
         )
+        fast_ctx_dim = self.fast_encoder.output_dim if self.fast_encoder is not None else 0
+        effective_ctx_dim = slow_ctx_dim + fast_ctx_dim
         self._actor_uses_context = bool(self.history_encoder is not None and cfg.actor_uses_context)
-        actor_ctx_dim = self.history_encoder.output_dim if self._actor_uses_context else 0
+        actor_ctx_dim = effective_ctx_dim if self._actor_uses_context else 0
 
-        # 4. World Model Dynamics (reuses vanilla supermimic.models.Dynamics: 54 + 22 + ctx_dim -> 28)
+        # 4. World Model Dynamics (54 + 22 + ctx_dim -> 28; V2: 92D, V3: 100D) + optional V3 Fast Latent Dynamics
         self.dynamics = Dynamics(
             representation=self.representation,
             num_actions=self.env.num_actions,
@@ -147,6 +171,21 @@ class Q1SuperMimicRunner:
             action_offset=self.env.action_offset,
             hidden_dims=cfg.dynamics_hidden_dims,
         ).to(self.device)
+        self.latent_dynamics: FastLatentDynamics | None = (
+            FastLatentDynamics(
+                rep_state_dim=self.representation.rep_state_dim,
+                num_actions=self.env.num_actions,
+                slow_ctx_dim=slow_ctx_dim,
+                fast_ctx_dim=fast_ctx_dim,
+                action_scale=self.env.action_scale,
+                action_offset=self.env.action_offset,
+                hidden_dims=cfg.latent_dynamics.hidden_dims,
+                latent_bound=cfg.latent_dynamics.latent_bound,
+                latent_norm=cfg.latent_dynamics.latent_norm,
+            ).to(self.device)
+            if self.fast_encoder is not None
+            else None
+        )
 
         # 5. Actor (4*72 + cmd(3) + z_dyn(16) = 307D logical) & Critic (54 + 3 + 16 = 73D)
         proprio_dim = self.representation.proprio_obs_dim(self.env.num_actions)  # 72
@@ -183,7 +222,7 @@ class Q1SuperMimicRunner:
             self.amp_module = AMPModule(cfg.amp, device=self.device)
             self.amp_learner = AMPLearner(self.amp_module, self.amp_dataset, cfg.amp, device=self.device)
 
-        # 7. Differentiable TaskWorldModelEnv (fixed z_dyn across 24-step imagination rollout)
+        # 7. Differentiable TaskWorldModelEnv (fixed z_slow + recursive z_fast in V3)
         self.wm_env = TaskWorldModelEnv(
             dynamics=self.dynamics,
             representation=self.representation,
@@ -196,9 +235,10 @@ class Q1SuperMimicRunner:
             amp_module=self.amp_module,
             use_phase_clock_obs=cfg.use_phase_clock_obs,
             actor_uses_context=self._actor_uses_context,
+            latent_dynamics=self.latent_dynamics,
         )
 
-        # 8. Fleet-ready Replay Buffer (contiguous storage; dynamic 64-frame history windows)
+        # 8. Fleet-ready Replay Buffer (contiguous storage; dynamic 64-frame / 16-frame history windows)
         self.replay_buffer = FleetReplayBuffer(
             buffer_size=cfg.buffer_size,
             num_envs=self.env.num_envs,
@@ -218,6 +258,8 @@ class Q1SuperMimicRunner:
             self.representation,
             cfg.wm,
             history_encoder=self.history_encoder,
+            fast_encoder=self.fast_encoder,
+            latent_dynamics=self.latent_dynamics,
             device=self.device,
             use_cuda_graph=cfg.use_cuda_graph,
         )
@@ -227,6 +269,7 @@ class Q1SuperMimicRunner:
             self.wm_env,
             cfg.policy,
             history_encoder=self.history_encoder,
+            fast_encoder=self.fast_encoder,
             device=self.device,
         )
 
@@ -375,7 +418,17 @@ class Q1SuperMimicRunner:
                     self._ctx_steps_since_refresh[idx] = 0
                     self._ctx_need_refresh[idx] = False
                 if self._actor_uses_context:
-                    actor_fields["context"] = self._cached_z_dyn
+                    if self.fast_encoder is not None:
+                        self.fast_encoder.eval()
+                        L_f = self.fast_encoder.history_length
+                        with torch.autocast("cuda", torch.bfloat16, enabled=self._enc_history.is_cuda):
+                            z_fast = self.fast_encoder(
+                                self._enc_history[:, -L_f:, :],
+                                self._enc_valid_mask[:, -L_f:],
+                            ).float()
+                        actor_fields["context"] = torch.cat([self._cached_z_dyn, z_fast], dim=-1)
+                    else:
+                        actor_fields["context"] = self._cached_z_dyn
 
             actor_td = TensorDict(actor_fields, batch_size=[self.env.num_envs], device=self.device)
 
@@ -461,6 +514,7 @@ class Q1SuperMimicRunner:
         """Run WM (+ TCN Encoder) update, optional AMP Discriminator update, and BPTT Policy update."""
         logs: dict[str, float] = {}
         use_enc = self.history_encoder is not None
+        use_fast = self.fast_encoder is not None and self.latent_dynamics is not None
         use_pair = use_enc and float(self.cfg.wm.consistency_loss_weight) > 0.0
         smooth_k = (
             max(1, int(self.cfg.encoder.context_smoothing_num_anchors))
@@ -468,8 +522,9 @@ class Q1SuperMimicRunner:
             else 1
         )
         smooth_int = max(1, int(self.cfg.encoder.context_update_interval_steps))
+        fast_len = self.fast_encoder.history_length if self.fast_encoder is not None else 16
 
-        # 1. Joint World Model + History Context Encoder supervised update (8-step rollout + optional V2a/V2b)
+        # 1. Joint World Model + Slow/Fast Context Encoder (+ Latent Dynamics in V3) supervised update
         wm_batches = [
             self.replay_buffer.sample_wm_batch(
                 rollout_steps=self.cfg.wm.horizon,
@@ -482,6 +537,9 @@ class Q1SuperMimicRunner:
                 cross_cmd_boost=self.cfg.wm.consistency_cross_cmd_boost,
                 smoothing_num_anchors=smooth_k,
                 smoothing_interval_steps=smooth_int,
+                align_slow_anchor=self._align_slow_anchor,
+                include_fast_sequence=use_fast,
+                fast_history_len=fast_len,
             )
             for _ in range(self.cfg.wm.num_batches)
         ]
@@ -505,7 +563,7 @@ class Q1SuperMimicRunner:
             for k, v in amp_logs.items():
                 logs[k] = float(v.item())
 
-        # 3. BPTT Actor-Critic update (Encoder, Dynamics, AMP strictly frozen; anchor-prioritized starts)
+        # 3. BPTT Actor-Critic update (Encoders, Dynamics, LatentDynamics, AMP strictly frozen)
         if train_policy:
             starts = [
                 self.replay_buffer.sample_policy_start(
@@ -516,6 +574,9 @@ class Q1SuperMimicRunner:
                     anchor_prob=self.cfg.encoder.policy_anchor_sample_prob,
                     smoothing_num_anchors=smooth_k,
                     smoothing_interval_steps=smooth_int,
+                    align_slow_anchor=self._align_slow_anchor,
+                    include_fast_history=use_fast,
+                    fast_history_len=fast_len,
                 )
                 for _ in range(self.cfg.policy.num_batches)
             ]
@@ -538,6 +599,8 @@ class Q1SuperMimicRunner:
             actor_optimizers=self.policy_learner.actor_optimizers,
             critic_optimizers=self.policy_learner.critic_optimizers,
             history_encoder=self.history_encoder,
+            fast_encoder=self.fast_encoder,
+            latent_dynamics=self.latent_dynamics,
             amp_module=self.amp_module,
             amp_optimizer=self.amp_learner.optimizer if self.amp_learner is not None else None,
             counters={
@@ -564,6 +627,8 @@ class Q1SuperMimicRunner:
             actor_optimizers=self.policy_learner.actor_optimizers,
             critic_optimizers=self.policy_learner.critic_optimizers,
             history_encoder=self.history_encoder,
+            fast_encoder=self.fast_encoder,
+            latent_dynamics=self.latent_dynamics,
             amp_module=self.amp_module,
             amp_optimizer=self.amp_learner.optimizer if self.amp_learner is not None else None,
             replay_buffer=self.replay_buffer,
@@ -647,6 +712,9 @@ class Q1SuperMimicRunner:
                     "iter": it,
                     "wall_s": round(now - t_start, 2),
                     "total_env_steps": self.total_env_steps,
+                    "total_wm_updates": self.total_wm_updates,
+                    "total_policy_updates": self.total_policy_updates,
+                    "total_amp_updates": self.total_amp_updates,
                     "transitions_per_s": round(win_steps / dt_win, 1),
                     "wm_updates_per_s": round(win_wm / dt_win, 2),
                     "policy_updates_per_s": round(win_pol / dt_win, 2),
@@ -672,7 +740,12 @@ class Q1SuperMimicRunner:
                         if self.cfg.wm.consistency_loss_weight > 0.0
                         else ""
                     )
-                    enc_str = f" | zStd={rec.get('Encoder/z_std_mean', 0.0):.3f}{inv_part}"
+                    fast_part = (
+                        f" L_fast={rec.get('Loss/fast_pred', 0.0):.4f} zFStd={rec.get('FastEncoder/z_std_mean', 0.0):.3f}"
+                        if self.fast_encoder is not None
+                        else ""
+                    )
+                    enc_str = f" | zStd={rec.get('Encoder/z_std_mean', 0.0):.3f}{inv_part}{fast_part}"
                 print(
                     f"[it {it:4d}/{self.cfg.max_iterations}] "
                     f"steps={self.total_env_steps/1e6:.2f}M ({rec['transitions_per_s']:.0f}/s) | "

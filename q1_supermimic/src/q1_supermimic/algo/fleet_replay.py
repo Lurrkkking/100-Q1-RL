@@ -164,6 +164,41 @@ class FleetReplayBuffer(ReplayBuffer):
         enc_hist = torch.cat([proprio, torque, imu_acc], dim=-1)        # (B, L, 97)
         return enc_hist, valid_mask
 
+    def _locate_slow_anchor_age(
+        self,
+        env_idx: torch.Tensor,
+        query_age: torch.Tensor,
+        interval_steps: int,
+        base: int,
+        bad_csum: torch.Tensor,
+    ) -> torch.Tensor:
+        """Locate the most recent in-episode ``context_refresh_anchor`` within
+        ``[query_age - interval_steps + 1, query_age]`` (strictly ``<= query_age``).
+
+        Guarantees exact Sample-and-Hold Slow Context alignment with real 24-step deployment.
+        Falls back cleanly to ``query_age`` if no anchor marker exists in the lookback window.
+        """
+        H = max(1, int(interval_steps))
+        T = self.buffer_size
+        dev = self.device
+
+        lb = torch.arange(H, device=dev)  # [0, 1, ..., H-1], 0 = query_age itself
+        cand_anchor_age = query_age[:, None] - lb[None, :]  # (B, H)
+        cand_in_range = cand_anchor_age >= 0
+        cand_clamped = cand_anchor_age.clamp(min=0)
+        cand_slots = (base + cand_clamped) % T
+        e_exp = env_idx[:, None]
+        q_bad = bad_csum[env_idx, query_age][:, None]  # (B, 1)
+        c_bad = bad_csum[e_exp, cand_clamped]          # (B, H)
+        is_anc = (
+            self._storage["context_refresh_anchor"][e_exp, cand_slots]
+            & cand_in_range
+            & (c_bad == q_bad)
+        )
+        has_anc = is_anc.any(dim=1)
+        first_offset = is_anc.long().argmax(dim=1)  # smallest lookback offset (most recent anchor)
+        return torch.where(has_anc, query_age - first_offset, query_age)
+
     def _gather_smoothed_anchor_histories(
         self,
         env_idx: torch.Tensor,
@@ -192,23 +227,11 @@ class FleetReplayBuffer(ReplayBuffer):
         B = env_idx.shape[0]
         K = max(1, int(num_anchors))
         H = max(1, int(interval_steps))
-        T = self.buffer_size
         dev = self.device
+        e_exp = env_idx[:, None]
 
         # 1. Locate most recent in-episode context_refresh_anchor within lookback [0 .. H-1]
-        lb = torch.arange(H, device=dev)  # [0, 1, ..., H-1], 0 = query_age itself
-        cand_anchor_age = query_age[:, None] - lb[None, :]  # (B, H)
-        cand_in_range = cand_anchor_age >= 0
-        cand_clamped = cand_anchor_age.clamp(min=0)
-        cand_slots = (base + cand_clamped) % T
-        e_exp = env_idx[:, None]
-        # Contiguous from cand_clamped -> query_age iff bad_csum[e, query_age] == bad_csum[e, cand_clamped]
-        q_bad = bad_csum[env_idx, query_age][:, None]  # (B, 1)
-        c_bad = bad_csum[e_exp, cand_clamped]          # (B, H)
-        is_anc = self._storage["context_refresh_anchor"][e_exp, cand_slots] & cand_in_range & (c_bad == q_bad)
-        has_anc = is_anc.any(dim=1)
-        first_offset = is_anc.long().argmax(dim=1)  # smallest lookback offset (most recent anchor)
-        last_anchor_age = torch.where(has_anc, query_age - first_offset, query_age)  # (B,)
+        last_anchor_age = self._locate_slow_anchor_age(env_idx, query_age, H, base, bad_csum)
 
         # 2. Past K anchors spaced by H steps backward from last_anchor_age
         k_steps = torch.arange(K, device=dev) * H  # [0, H, 2H, ..., (K-1)*H]
@@ -366,6 +389,9 @@ class FleetReplayBuffer(ReplayBuffer):
         cross_cmd_boost: float = 2.0,
         smoothing_num_anchors: int = 1,
         smoothing_interval_steps: int = 24,
+        align_slow_anchor: bool = False,
+        include_fast_sequence: bool = False,
+        fast_history_len: int = 16,
     ) -> TensorDict:
         """Sample ``batch_size`` valid multi-step WM sequences of length ``rollout_steps + 1``.
 
@@ -374,12 +400,20 @@ class FleetReplayBuffer(ReplayBuffer):
           - ``action``: ``(B, 8, 22)`` (``a_0..a_7`` executed actions)
           - ``sim_ctx``: ``(B, C)`` (fallback constant context when encoder disabled)
           - When ``include_enc_history=True``:
-            - ``enc_history``: ``(B, enc_history_len, 97)`` ending at ``t_0`` (strictly ``<= t_0``)
+            - ``enc_history``: ``(B, enc_history_len, 97)`` ending at ``slow_anchor_age`` (``<= t_0``
+              when ``align_slow_anchor=True`` matching 24-step S&H, or ``t_0`` for legacy V2)
             - ``enc_valid_mask``: ``(B, enc_history_len)`` bool
-          - When ``include_temporal_pair=True`` (V2a):
+          - When ``include_temporal_pair=True`` (V2a / V3):
             - ``pair_enc_history``, ``pair_enc_valid_mask``, ``pair_valid``, ``pair_delta``
+              (strictly backward from ``slow_anchor_age``)
           - When ``smoothing_num_anchors > 1`` (V2b):
             - ``enc_anchor_histories``, ``enc_anchor_valid_masks``, ``enc_anchor_present``
+          - When ``include_fast_sequence=True`` (V3 Slow-Fast):
+            - ``fast_seq_history``: ``(B, fast_history_len + rollout_steps, 97)`` ending at ``t_0 + H``
+            - ``fast_seq_valid_mask``: ``(B, fast_history_len + rollout_steps)`` bool
+              Because ``[t_0 .. t_0 + H]`` is strictly contiguous, unfolding with window
+              ``fast_history_len`` yields exact causal ``H^{fast}_{t_0}`` (idx 0) and future
+              target histories ``H^{fast}_{t_0+1} .. H^{fast}_{t_0+H}`` (idx 1..H).
         """
         L_seq = rollout_steps + 1  # e.g., 8 rollout steps -> 9 consecutive frames [0..8]
         B, E, T = batch_size, self.num_envs, self.buffer_size
@@ -415,13 +449,19 @@ class FleetReplayBuffer(ReplayBuffer):
             "sim_ctx": self._storage["sim_ctx"][env_idx, seq_slots[:, 0]],      # (B, C)
         }
         if include_enc_history:
-            enc_hist, enc_mask = self._gather_causal_enc_history(env_idx, start_age, enc_history_len, base)
+            if align_slow_anchor:
+                slow_age = self._locate_slow_anchor_age(
+                    env_idx, start_age, smoothing_interval_steps, base, bad_csum
+                )
+            else:
+                slow_age = start_age
+            enc_hist, enc_mask = self._gather_causal_enc_history(env_idx, slow_age, enc_history_len, base)
             fields["enc_history"] = enc_hist
             fields["enc_valid_mask"] = enc_mask
             if include_temporal_pair:
                 p_hist, p_mask, p_valid, p_delta = self._sample_causal_temporal_pairs(
                     env_idx,
-                    start_age,
+                    slow_age,
                     enc_history_len,
                     pair_delta_min,
                     pair_delta_max,
@@ -446,6 +486,13 @@ class FleetReplayBuffer(ReplayBuffer):
                 fields["enc_anchor_histories"] = a_hists
                 fields["enc_anchor_valid_masks"] = a_masks
                 fields["enc_anchor_present"] = a_present
+        if include_fast_sequence:
+            fast_seq_len = int(fast_history_len) + rollout_steps
+            fast_seq_hist, fast_seq_mask = self._gather_causal_enc_history(
+                env_idx, start_age + rollout_steps, fast_seq_len, base
+            )
+            fields["fast_seq_history"] = fast_seq_hist
+            fields["fast_seq_valid_mask"] = fast_seq_mask
         return TensorDict(fields, batch_size=[B], device=dev)
 
     def sample_policy_start(
@@ -458,12 +505,19 @@ class FleetReplayBuffer(ReplayBuffer):
         anchor_prob: float = 0.85,
         smoothing_num_anchors: int = 1,
         smoothing_interval_steps: int = 24,
+        align_slow_anchor: bool = False,
+        include_fast_history: bool = False,
+        fast_history_len: int = 16,
     ) -> TensorDict:
         """Sample imagination start states, prioritizing true ``context_refresh_anchor`` frames.
 
-        Dynamically constructs BOTH:
+        Dynamically constructs:
           - ``sensor_window`` ``(B, actor_history_len, 72)`` + ``pad_mask`` ``(B, actor_history_len)``
           - ``enc_history`` ``(B, enc_history_len, 97)`` + ``enc_valid_mask`` ``(B, enc_history_len)``
+            (aligned to S&H slow anchor when ``align_slow_anchor=True``)
+          - When ``include_fast_history=True`` (V3 Slow-Fast):
+            ``fast_enc_history`` ``(B, fast_history_len, 97)`` + ``fast_enc_valid_mask`` ``(B, fast_history_len)``
+            strictly at ``start_age`` (50 Hz)
           - When ``smoothing_num_anchors > 1`` (V2b):
             ``enc_anchor_histories``, ``enc_anchor_valid_masks``, ``enc_anchor_present``
         """
@@ -493,9 +547,13 @@ class FleetReplayBuffer(ReplayBuffer):
                     env_idx[use_anchor] = a_env
                     start_age[use_anchor] = a_age
 
-        # Gather actor proprio history window (reuses the exact same strict boundary logic!)
-        L_max = max(actor_history_len, enc_history_len if include_enc_history else actor_history_len)
-        full_enc_hist, full_valid_mask = self._gather_causal_enc_history(env_idx, start_age, L_max, base)
+        # Gather actor proprio history (+ fast history at start_age) using strict boundary logic
+        L_cur = actor_history_len
+        if include_fast_history:
+            L_cur = max(L_cur, fast_history_len)
+        if include_enc_history and not align_slow_anchor:
+            L_cur = max(L_cur, enc_history_len)
+        cur_hist, cur_valid_mask = self._gather_causal_enc_history(env_idx, start_age, L_cur, base)
 
         anchor_slot = (base + start_age) % T
         fields: dict[str, torch.Tensor] = {
@@ -507,15 +565,31 @@ class FleetReplayBuffer(ReplayBuffer):
         if "gait_phase" in self._storage.keys():
             fields["gait_phase"] = self._storage["gait_phase"][env_idx, anchor_slot]
         if actor_history_len > 1:
-            fields["sensor_window"] = full_enc_hist[:, -actor_history_len:, :72]
-            fields["pad_mask"] = ~full_valid_mask[:, -actor_history_len:]
+            fields["sensor_window"] = cur_hist[:, -actor_history_len:, :72]
+            fields["pad_mask"] = ~cur_valid_mask[:, -actor_history_len:]
+        if include_fast_history:
+            fields["fast_enc_history"] = cur_hist[:, -fast_history_len:, :]
+            fields["fast_enc_valid_mask"] = cur_valid_mask[:, -fast_history_len:]
         if include_enc_history:
-            fields["enc_history"] = full_enc_hist[:, -enc_history_len:, :]
-            fields["enc_valid_mask"] = full_valid_mask[:, -enc_history_len:]
-            if smoothing_num_anchors > 1:
+            need_bad_csum = align_slow_anchor or (smoothing_num_anchors > 1)
+            bad_csum = None
+            if need_bad_csum:
                 link_ok = self._is_contiguous_transition(base).long()
                 bad_link = 1 - link_ok
                 bad_csum = torch.cat([bad_link.new_zeros(E, 1), bad_link.cumsum(1)], dim=1)
+            if align_slow_anchor:
+                assert bad_csum is not None
+                slow_age = self._locate_slow_anchor_age(
+                    env_idx, start_age, smoothing_interval_steps, base, bad_csum
+                )
+                slow_h, slow_m = self._gather_causal_enc_history(env_idx, slow_age, enc_history_len, base)
+                fields["enc_history"] = slow_h
+                fields["enc_valid_mask"] = slow_m
+            else:
+                fields["enc_history"] = cur_hist[:, -enc_history_len:, :]
+                fields["enc_valid_mask"] = cur_valid_mask[:, -enc_history_len:]
+            if smoothing_num_anchors > 1:
+                assert bad_csum is not None
                 a_hists, a_masks, a_present = self._gather_smoothed_anchor_histories(
                     env_idx,
                     start_age,
