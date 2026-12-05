@@ -179,5 +179,7 @@ def load_full_checkpoint(
                 # never bridge across a save/resume discontinuity in multi-step WM sampling.
                 last_slot = (replay_buffer._step - 1) % replay_buffer.buffer_size
                 replay_buffer._storage["truncated"][:, last_slot] = True
+            if hasattr(replay_buffer, "invalidate_cache"):
+                replay_buffer.invalidate_cache()
 
     return payload.get("counters", {})

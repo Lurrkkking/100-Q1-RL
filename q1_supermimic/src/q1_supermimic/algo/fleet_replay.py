@@ -87,6 +87,109 @@ class FleetReplayBuffer(ReplayBuffer):
         super().__init__(schema=schema, buffer_size=buffer_size, num_envs=num_envs, device=device)
         self.step_dt = float(step_dt)
         self.max_dt_gap = 1.5 * self.step_dt
+        # Monotonic generation counter for deterministic continuity/validity caching
+        # (invalidated on every insert, reset, clear, or checkpoint restore).
+        self._generation: int = 0
+        self._cache_gen: int = -1
+        self._cached_base: int = 0
+        self._cached_link_ok: torch.Tensor | None = None
+        self._cached_bad_csum: torch.Tensor | None = None
+        self._cached_wm_valid: dict[int, tuple[torch.Tensor, torch.Tensor, bool]] = {}
+        self._cached_amp_valid: tuple[torch.Tensor, torch.Tensor, bool] | None = None
+        self._cached_anchor_valid: tuple[torch.Tensor, torch.Tensor, bool] | None = None
+
+    def invalidate_cache(self) -> None:
+        """Invalidate all cached continuity & eligibility masks (call after any buffer mutation)."""
+        self._generation += 1
+        self._cache_gen = -1
+        self._cached_link_ok = None
+        self._cached_bad_csum = None
+        self._cached_wm_valid.clear()
+        self._cached_amp_valid = None
+        self._cached_anchor_valid = None
+
+    def insert(self, data: TensorDict) -> None:
+        super().insert(data)
+        self.invalidate_cache()
+
+    def clear(self) -> None:
+        if hasattr(super(), "clear"):
+            super().clear()  # type: ignore[misc]
+        else:
+            self.num_transitions = 0
+            self._step = 0
+        self.invalidate_cache()
+
+    def reset(self) -> None:
+        if hasattr(super(), "reset"):
+            super().reset()  # type: ignore[misc]
+        else:
+            self.num_transitions = 0
+            self._step = 0
+        self.invalidate_cache()
+
+    def _ensure_continuity_cache(self) -> tuple[int, torch.Tensor, torch.Tensor]:
+        """Return cached ``(base, link_ok_bool, bad_csum)`` for the current buffer generation."""
+        if self._cache_gen == self._generation and self._cached_link_ok is not None and self._cached_bad_csum is not None:
+            return self._cached_base, self._cached_link_ok, self._cached_bad_csum
+        E, T, n = self.num_envs, self.buffer_size, self.num_transitions
+        base = self._step if n == T else 0
+        link_ok = self._is_contiguous_transition(base)  # (E, T) bool
+        bad_link = 1 - link_ok.long()
+        bad_csum = torch.cat([bad_link.new_zeros(E, 1), bad_link.cumsum(1)], dim=1)  # (E, T+1)
+        self._cache_gen = self._generation
+        self._cached_base = base
+        self._cached_link_ok = link_ok
+        self._cached_bad_csum = bad_csum
+        self._cached_wm_valid.clear()
+        self._cached_amp_valid = None
+        self._cached_anchor_valid = None
+        return base, link_ok, bad_csum
+
+    def _get_wm_validity(self, rollout_steps: int) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Return cached ``(csum, total, has_any_valid)`` for multi-step WM sampling."""
+        base, _, bad_csum = self._ensure_continuity_cache()
+        if rollout_steps in self._cached_wm_valid:
+            return self._cached_wm_valid[rollout_steps]
+        E, T, n = self.num_envs, self.buffer_size, self.num_transitions
+        dev = self.device
+        c = torch.cat([bad_csum, bad_csum.new_zeros(E, rollout_steps)], dim=1)
+        ages = torch.arange(T, device=dev)
+        valid_start = (c[:, rollout_steps : rollout_steps + T] == c[:, :T]) & (ages + rollout_steps < n)
+        csum = valid_start.cumsum(dim=1, dtype=torch.long)
+        total = csum[:, -1]
+        has_valid = bool((total > 0).any().item())
+        entry = (csum, total, has_valid)
+        self._cached_wm_valid[rollout_steps] = entry
+        return entry
+
+    def _get_amp_validity(self) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Return cached ``(csum, total, has_any_valid)`` for 2-step AMP pair sampling."""
+        _, link_ok, _ = self._ensure_continuity_cache()
+        if self._cached_amp_valid is not None:
+            return self._cached_amp_valid
+        T, n, dev = self.buffer_size, self.num_transitions, self.device
+        valid = link_ok & (torch.arange(T, device=dev)[None, :] + 1 < n)
+        csum = valid.cumsum(dim=1, dtype=torch.long)
+        total = csum[:, -1]
+        has_valid = bool((total > 0).any().item())
+        self._cached_amp_valid = (csum, total, has_valid)
+        return self._cached_amp_valid
+
+    def _get_anchor_validity(self) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Return cached ``(csum, total, has_any_anchor)`` for policy start anchor sampling."""
+        base, _, _ = self._ensure_continuity_cache()
+        if self._cached_anchor_valid is not None:
+            return self._cached_anchor_valid
+        T, n, dev = self.buffer_size, self.num_transitions, self.device
+        ages = torch.arange(T, device=dev)
+        slots = (base + ages) % T
+        is_anchor = self._storage["context_refresh_anchor"][:, slots] & (ages[None, :] < n)
+        csum = is_anchor.cumsum(dim=1, dtype=torch.long)
+        total = csum[:, -1]
+        has_anc = bool((total > 0).any().item())
+        self._cached_anchor_valid = (csum, total, has_anc)
+        return self._cached_anchor_valid
 
     def _is_contiguous_transition(self, base: int) -> torch.Tensor:
         """Compute ``(E, T)`` bool mask where entry ``age`` is True iff transition ``age -> age+1``
@@ -421,19 +524,9 @@ class FleetReplayBuffer(ReplayBuffer):
         if L_seq > T:
             raise ValueError(f"rollout_steps+1 ({L_seq}) exceeds buffer_size ({T})")
 
-        base = self._step if n == T else 0
-        # A start age `a` has a valid rollout of `rollout_steps` iff all links [a .. a+rollout_steps-1]
-        # are contiguous and a + rollout_steps < n.
-        link_ok = self._is_contiguous_transition(base).long()  # (E, T)
-        bad_link = 1 - link_ok
-        bad_csum = torch.cat([bad_link.new_zeros(E, 1), bad_link.cumsum(1)], dim=1)  # (E, T+1)
-        c = torch.cat([bad_csum, bad_link.new_zeros(E, rollout_steps)], dim=1)
-        ages = torch.arange(T, device=dev)
-        valid_start = (c[:, rollout_steps : rollout_steps + T] == c[:, :T]) & (ages + rollout_steps < n)
-
-        csum = valid_start.cumsum(dim=1, dtype=torch.long)
-        total = csum[:, -1]
-        if not (total > 0).any():
+        base, _, bad_csum = self._ensure_continuity_cache()
+        csum, total, has_valid = self._get_wm_validity(rollout_steps)
+        if not has_valid:
             raise RuntimeError(f"FleetReplayBuffer: no valid WM sequences (rollout_steps={rollout_steps}, n={n})")
 
         env_idx = torch.multinomial((total > 0).float(), B, replacement=True)
@@ -525,27 +618,21 @@ class FleetReplayBuffer(ReplayBuffer):
         dev, n = self.device, self.num_transitions
         if n < 1:
             raise RuntimeError("sample_policy_start on empty buffer")
-        base = self._step if n == T else 0
+        base, _, bad_csum = self._ensure_continuity_cache()
 
-        # Draw uniformly across filled frames, or preferentially from context refresh anchors
+        # Draw uniformly across filled frames, or preferentially from context refresh anchors (zero host sync!)
         env_idx = torch.randint(E, (B,), device=dev)
         start_age = torch.randint(n, (B,), device=dev)
 
         if include_enc_history and anchor_prob > 0.0:
-            ages = torch.arange(T, device=dev)
-            slots = (base + ages) % T
-            is_anchor = self._storage["context_refresh_anchor"][:, slots] & (ages[None, :] < n)
-            csum = is_anchor.cumsum(dim=1, dtype=torch.long)
-            total = csum[:, -1]
-            if (total > 0).any():
+            csum, total, has_anc = self._get_anchor_validity()
+            if has_anc:
                 use_anchor = torch.rand(B, device=dev) < anchor_prob
-                n_anc = int(use_anchor.sum().item())
-                if n_anc > 0:
-                    a_env = torch.multinomial((total > 0).float(), n_anc, replacement=True)
-                    u = (torch.rand(n_anc, device=dev) * total[a_env].float()).long()
-                    a_age = torch.searchsorted(csum[a_env], u[:, None], right=True).squeeze(-1)
-                    env_idx[use_anchor] = a_env
-                    start_age[use_anchor] = a_age
+                a_env = torch.multinomial((total > 0).float(), B, replacement=True)
+                u = (torch.rand(B, device=dev) * total[a_env].float()).long()
+                a_age = torch.searchsorted(csum[a_env], u[:, None], right=True).squeeze(-1)
+                env_idx = torch.where(use_anchor, a_env, env_idx)
+                start_age = torch.where(use_anchor, a_age, start_age)
 
         # Gather actor proprio history (+ fast history at start_age) using strict boundary logic
         L_cur = actor_history_len
@@ -571,14 +658,7 @@ class FleetReplayBuffer(ReplayBuffer):
             fields["fast_enc_history"] = cur_hist[:, -fast_history_len:, :]
             fields["fast_enc_valid_mask"] = cur_valid_mask[:, -fast_history_len:]
         if include_enc_history:
-            need_bad_csum = align_slow_anchor or (smoothing_num_anchors > 1)
-            bad_csum = None
-            if need_bad_csum:
-                link_ok = self._is_contiguous_transition(base).long()
-                bad_link = 1 - link_ok
-                bad_csum = torch.cat([bad_link.new_zeros(E, 1), bad_link.cumsum(1)], dim=1)
             if align_slow_anchor:
-                assert bad_csum is not None
                 slow_age = self._locate_slow_anchor_age(
                     env_idx, start_age, smoothing_interval_steps, base, bad_csum
                 )
@@ -589,7 +669,6 @@ class FleetReplayBuffer(ReplayBuffer):
                 fields["enc_history"] = cur_hist[:, -enc_history_len:, :]
                 fields["enc_valid_mask"] = cur_valid_mask[:, -enc_history_len:]
             if smoothing_num_anchors > 1:
-                assert bad_csum is not None
                 a_hists, a_masks, a_present = self._gather_smoothed_anchor_histories(
                     env_idx,
                     start_age,
@@ -606,13 +685,11 @@ class FleetReplayBuffer(ReplayBuffer):
 
     def sample_amp_pairs(self, batch_size: int) -> TensorDict:
         """Sample valid real consecutive 2-step transitions ``(s_t, s_{t+1}, cmd_t)`` for AMP."""
-        B, E, T = batch_size, self.num_envs, self.buffer_size
+        B, T = batch_size, self.buffer_size
         dev, n = self.device, self.num_transitions
-        base = self._step if n == T else 0
-        link_ok = self._is_contiguous_transition(base) & (torch.arange(T, device=dev)[None, :] + 1 < n)
-        csum = link_ok.cumsum(dim=1, dtype=torch.long)
-        total = csum[:, -1]
-        if not (total > 0).any():
+        base, _, _ = self._ensure_continuity_cache()
+        csum, total, has_valid = self._get_amp_validity()
+        if not has_valid:
             raise RuntimeError(f"FleetReplayBuffer: no valid 2-step AMP pairs (n={n})")
         env_idx = torch.multinomial((total > 0).float(), B, replacement=True)
         u = (torch.rand(B, device=dev) * total[env_idx].float()).long()

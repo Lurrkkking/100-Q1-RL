@@ -26,8 +26,10 @@ from q1_supermimic.algo.q1_learners import (
     Q1PolicyLearnerCfg,
     Q1WorldModelLearner,
     Q1WorldModelLearnerCfg,
+    _AsyncCapturedUpdate,
     add_encoder_sensor_noise,
 )
+from supermimic.learners.learner_utils import graph_state
 from q1_supermimic.algo.q1_models import (
     FastLatentDynamics,
     FastLatentDynamicsCfg,
@@ -102,6 +104,8 @@ class Q1TrainCfg:
     save_interval: int = 1000
     save_replay: bool = False
     use_cuda_graph: bool = True
+    use_torch_compile: bool = True
+    use_collection_cuda_graph: bool = True
     resume_from: str | None = None
 
 
@@ -236,6 +240,7 @@ class Q1SuperMimicRunner:
             use_phase_clock_obs=cfg.use_phase_clock_obs,
             actor_uses_context=self._actor_uses_context,
             latent_dynamics=self.latent_dynamics,
+            use_torch_compile=cfg.use_torch_compile,
         )
 
         # 8. Fleet-ready Replay Buffer (contiguous storage; dynamic 64-frame / 16-frame history windows)
@@ -262,6 +267,7 @@ class Q1SuperMimicRunner:
             latent_dynamics=self.latent_dynamics,
             device=self.device,
             use_cuda_graph=cfg.use_cuda_graph,
+            use_torch_compile=cfg.use_torch_compile,
         )
         self.policy_learner = Q1ActorCriticLearner(
             self.actor,
@@ -271,6 +277,36 @@ class Q1SuperMimicRunner:
             history_encoder=self.history_encoder,
             fast_encoder=self.fast_encoder,
             device=self.device,
+            use_torch_compile=cfg.use_torch_compile,
+        )
+
+        # Compiled batched AMP feature extraction (pure FK math on 2*U*bs states, zero state_dict impact)
+        if cfg.use_torch_compile and str(self.device).startswith("cuda"):
+            self._amp_feat_from_full_state_fn = torch.compile(
+                self._extract_amp_feat_from_full_state_impl, mode="default"
+            )
+            self._fast_enc_collect_fn = (
+                torch.compile(self.fast_encoder, mode="default")
+                if self.fast_encoder is not None
+                else None
+            )
+        else:
+            self._amp_feat_from_full_state_fn = self._extract_amp_feat_from_full_state_impl
+            self._fast_enc_collect_fn = self.fast_encoder
+
+        # P1 Collection CUDA Graph (captures 50 Hz FastEncoder + Actor + exploration noise with
+        # static buffers & in-place expl_std GPU scalar; Slow S&H refresh remains outside graph).
+        self._expl_std_gpu = torch.zeros((), device=self.device, dtype=torch.float32)
+        self._collect_graph: _AsyncCapturedUpdate | None = (
+            _AsyncCapturedUpdate(self._collect_hot_step, self._collect_graph_state, warmup=3)
+            if (
+                cfg.use_cuda_graph
+                and cfg.use_collection_cuda_graph
+                and str(self.device).startswith("cuda")
+                and self.fast_encoder is not None
+                and self._actor_uses_context
+            )
+            else None
         )
 
         # Runtime collection trackers (4-frame actor ring + 64-frame encoder ring + sample-and-hold/smoothed z_dyn)
@@ -300,10 +336,25 @@ class Q1SuperMimicRunner:
         self.total_amp_updates = 0
         self._ep_return = torch.zeros(self.env.num_envs, device=self.device)
         self._ep_len = torch.zeros(self.env.num_envs, device=self.device)
+        # GPU-side episode stat accumulators (zero per-step CPU-GPU syncs; synced only at log_interval)
+        self._ep_ret_sum_gpu = torch.zeros((), device=self.device, dtype=torch.float64)
+        self._ep_len_sum_gpu = torch.zeros((), device=self.device, dtype=torch.float64)
+        self._ep_falls_gpu = torch.zeros((), device=self.device, dtype=torch.long)
+        self._ep_dones_gpu = torch.zeros((), device=self.device, dtype=torch.long)
         self._ep_returns_window: list[float] = []
         self._ep_lens_window: list[float] = []
         self._ep_falls = 0
         self._ep_dones = 0
+        # Cached static tensors for replay insertion metadata (avoid per-step full() allocations)
+        self._sim_prov_buf = torch.full(
+            (self.env.num_envs,), PROVENANCE_SIM_GT, dtype=torch.uint8, device=self.device
+        )
+        self._model_ver_buf = torch.zeros((self.env.num_envs,), dtype=torch.int32, device=self.device)
+        self._ones_col_bool = torch.ones((self.env.num_envs, 1), dtype=torch.bool, device=self.device)
+        self._reset_enc_mask_row = torch.zeros(
+            (1, self.cfg.encoder.history_length), dtype=torch.bool, device=self.device
+        )
+        self._reset_enc_mask_row[:, -1] = True
 
         if cfg.resume_from is not None:
             ckpt_p = Path(cfg.resume_from)
@@ -354,11 +405,8 @@ class Q1SuperMimicRunner:
             shifted_h = torch.cat([self._enc_history[:, 1:], next_frame.unsqueeze(1)], dim=1)
             self._enc_history = torch.where(done_b.view(-1, 1, 1), next_frame.unsqueeze(1), shifted_h)
 
-            ones_col = torch.ones((self.env.num_envs, 1), dtype=torch.bool, device=self.device)
-            shifted_m = torch.cat([self._enc_valid_mask[:, 1:], ones_col], dim=1)
-            reset_m = torch.zeros_like(self._enc_valid_mask)
-            reset_m[:, -1] = True
-            self._enc_valid_mask = torch.where(done_b.unsqueeze(-1), reset_m, shifted_m)
+            shifted_m = torch.cat([self._enc_valid_mask[:, 1:], self._ones_col_bool], dim=1)
+            self._enc_valid_mask = torch.where(done_b.unsqueeze(-1), self._reset_enc_mask_row, shifted_m)
 
             self._ctx_steps_since_refresh = torch.where(
                 done_b, torch.zeros_like(self._ctx_steps_since_refresh), self._ctx_steps_since_refresh + 1
@@ -373,7 +421,171 @@ class Q1SuperMimicRunner:
         frac = min(1.0, self.iteration / float(self.cfg.expl_noise_decay_iters))
         return self.cfg.expl_noise_start + frac * (self.cfg.expl_noise_end - self.cfg.expl_noise_start)
 
-    def collect_step(self, add_exploration: bool = True) -> dict[str, float]:
+    @staticmethod
+    def _sync_scalar_dict(d: dict[str, torch.Tensor | float]) -> dict[str, float]:
+        """Batch-convert GPU scalar tensors to Python floats via a single device->host transfer."""
+        if not d:
+            return {}
+        t_keys = [k for k, v in d.items() if torch.is_tensor(v)]
+        if not t_keys:
+            return {k: float(v) for k, v in d.items()}
+        vals = torch.stack([d[k].detach().float() for k in t_keys]).cpu().tolist()
+        out: dict[str, float] = {k: float(v) for k, v in d.items() if not torch.is_tensor(v)}
+        for k, val in zip(t_keys, vals, strict=True):
+            out[k] = float(val)
+        return out
+
+    def _extract_amp_feat_from_full_state_impl(self, full_states: torch.Tensor) -> torch.Tensor:
+        return extract_q1_amp_features_from_full_state(
+            full_states, self.env.fk, self.env.default_joint_pos
+        )
+
+    def _run_amp_update(self, amp_seq: TensorDict) -> dict[str, torch.Tensor]:
+        """Filter/sample covered AMP pairs BEFORE running a single batched compiled FK pass."""
+        assert self.amp_learner is not None
+        if amp_seq["command"].shape[0] == 0:
+            zero = torch.zeros((), device=self.device)
+            return {"AMP/loss": zero, "AMP/gp": zero, "AMP/expert_logit": zero, "AMP/agent_logit": zero}
+        idx = self.amp_learner.select_real_indices(amp_seq["command"])  # (U, bs)
+        if idx.numel() == 0:
+            zero = torch.zeros((), device=self.device)
+            return {"AMP/loss": zero, "AMP/gp": zero, "AMP/expert_logit": zero, "AMP/agent_logit": zero}
+        U, bs = idx.shape
+        flat_idx = idx.reshape(-1)
+        s_prev = amp_seq["state_prev"][flat_idx]
+        s_next = amp_seq["state_next"][flat_idx]
+        with torch.no_grad():
+            feats = self._amp_feat_from_full_state_fn(torch.cat([s_prev, s_next], dim=0))
+            n_half = flat_idx.shape[0]
+            f_prev = feats[:n_half].view(U, bs, -1)
+            f_next = feats[n_half:].view(U, bs, -1)
+        return self.amp_learner.update_preselected(f_prev, f_next)
+
+    @property
+    def collection_graph_captured(self) -> bool:
+        return self._collect_graph is not None and self._collect_graph._graph is not None
+
+    def _collect_graph_state(self) -> list[torch.Tensor]:
+        mods: list[torch.nn.Module] = [self.actor]
+        if self.fast_encoder is not None:
+            mods.append(self.fast_encoder)
+        return graph_state(mods, [])
+
+    def _collect_hot_step(self, inp: TensorDict) -> dict[str, torch.Tensor]:
+        """Fixed-shape 50 Hz collection hot path (FastEncoder + Actor + exploration noise)."""
+        assert self.fast_encoder is not None and self._fast_enc_collect_fn is not None
+        with torch.no_grad():
+            with torch.autocast("cuda", torch.bfloat16, enabled=inp["fast_hist"].is_cuda):
+                z_fast = self._fast_enc_collect_fn(inp["fast_hist"], inp["fast_mask"]).float()
+            ctx = torch.cat([inp["z_slow"], z_fast], dim=-1)
+            actor_fields: dict[str, torch.Tensor] = {
+                "history": inp["history"],
+                "command": inp["command"],
+                "context": ctx,
+            }
+            if "phase_clock" in inp.keys():
+                actor_fields["phase_clock"] = inp["phase_clock"]
+            actor_td = TensorDict(actor_fields, batch_size=[inp["history"].shape[0]], device=inp["history"].device)
+            actions = self.actor(actor_td)
+            sigma = inp["expl_std"]
+            actions = torch.clamp(
+                actions + sigma * torch.randn_like(actions),
+                -self.cfg.env.action_bound,
+                self.cfg.env.action_bound,
+            )
+            return {"actions": actions, "context": ctx}
+
+    def _collect_compute_actions(
+        self, obs: dict[str, torch.Tensor], add_exploration: bool = True
+    ) -> tuple[TensorDict, torch.Tensor, torch.Tensor]:
+        """Compute Slow S&H refresh + 50 Hz FastEncoder + Actor actions (+ exploration noise)."""
+        sim_actor = obs["actor"]
+        cmds = obs["command"]
+
+        if self.cfg.history_length == 1:
+            hist = self.representation.add_proprio_noise(sim_actor).unsqueeze(1)
+        else:
+            if self._sim_history is None:
+                self._seed_histories(obs)
+            assert self._sim_history is not None
+            hist = self._sim_history
+
+        refresh_mask = torch.zeros(self.env.num_envs, dtype=torch.bool, device=self.device)
+        actor_fields: dict[str, torch.Tensor] = {"history": hist, "command": cmds}
+        if self.cfg.use_phase_clock_obs:
+            actor_fields["phase_clock"] = obs["phase_clock"]
+
+        if self.history_encoder is not None:
+            if self._enc_history is None:
+                self._seed_histories(obs)
+            assert self._enc_history is not None and self._enc_valid_mask is not None and self._cached_z_dyn is not None
+            interval = max(1, int(self.cfg.encoder.context_update_interval_steps))
+            refresh_mask = self._ctx_need_refresh | (self._ctx_steps_since_refresh >= interval)
+            if refresh_mask.any():
+                self.history_encoder.eval()
+                idx = torch.nonzero(refresh_mask, as_tuple=False).squeeze(-1)
+                with torch.autocast("cuda", torch.bfloat16, enabled=self._enc_history.is_cuda):
+                    z_new = self.history_encoder(self._enc_history[idx], self._enc_valid_mask[idx]).float()
+                if self._ctx_smoother is not None:
+                    z_eff = self._ctx_smoother.push_and_compute(idx, z_new)
+                else:
+                    z_eff = z_new
+                self._cached_z_dyn[idx] = z_eff
+                self._ctx_steps_since_refresh[idx] = 0
+                self._ctx_need_refresh[idx] = False
+
+            # P1 Collection CUDA Graph fast path (V3 50 Hz FastEncoder + Actor + exploration noise)
+            if self._collect_graph is not None and self.fast_encoder is not None and self._actor_uses_context:
+                self.fast_encoder.eval()
+                self.actor.eval()
+                L_f = self.fast_encoder.history_length
+                sigma = self._current_expl_std() if add_exploration else 0.0
+                self._expl_std_gpu.fill_(sigma)
+                inp_fields: dict[str, torch.Tensor] = {
+                    "history": hist,
+                    "command": cmds,
+                    "z_slow": self._cached_z_dyn,
+                    "fast_hist": self._enc_history[:, -L_f:, :],
+                    "fast_mask": self._enc_valid_mask[:, -L_f:],
+                    "expl_std": self._expl_std_gpu,
+                }
+                if self.cfg.use_phase_clock_obs:
+                    inp_fields["phase_clock"] = obs["phase_clock"]
+                g_out = self._collect_graph(TensorDict(inp_fields, batch_size=[], device=self.device))
+                actor_fields["context"] = g_out["context"]
+                actor_td = TensorDict(actor_fields, batch_size=[self.env.num_envs], device=self.device)
+                return actor_td, g_out["actions"], refresh_mask
+
+            if self._actor_uses_context:
+                if self.fast_encoder is not None:
+                    self.fast_encoder.eval()
+                    L_f = self.fast_encoder.history_length
+                    with torch.autocast("cuda", torch.bfloat16, enabled=self._enc_history.is_cuda):
+                        fn = self._fast_enc_collect_fn if self._fast_enc_collect_fn is not None else self.fast_encoder
+                        z_fast = fn(
+                            self._enc_history[:, -L_f:, :],
+                            self._enc_valid_mask[:, -L_f:],
+                        ).float()
+                    actor_fields["context"] = torch.cat([self._cached_z_dyn, z_fast], dim=-1)
+                else:
+                    actor_fields["context"] = self._cached_z_dyn
+
+        actor_td = TensorDict(actor_fields, batch_size=[self.env.num_envs], device=self.device)
+        self.actor.eval()
+        actions = self.actor(actor_td)
+        if add_exploration:
+            sigma = self._current_expl_std()
+            if sigma > 0.0:
+                actions = torch.clamp(
+                    actions + sigma * torch.randn_like(actions),
+                    -self.cfg.env.action_bound,
+                    self.cfg.env.action_bound,
+                )
+        return actor_td, actions, refresh_mask
+
+    def collect_step(
+        self, add_exploration: bool = True, *, sync_logs: bool = True
+    ) -> dict[str, float] | dict[str, torch.Tensor]:
         """Step real GPU Q1 env once with 24-step sample-and-hold Context refresh, insert into FleetReplayBuffer."""
         with torch.no_grad():
             obs = self.env.get_observations()
@@ -385,68 +597,15 @@ class Q1SuperMimicRunner:
             prev_action = self.env.last_action.clone()
             sim_ctx = self.context_provider.get_context(self.env.num_envs, self.device)
 
-            if self.cfg.history_length == 1:
-                hist = self.representation.add_proprio_noise(sim_actor).unsqueeze(1)
-            else:
-                if self._sim_history is None:
-                    self._seed_histories(obs)
-                assert self._sim_history is not None
-                hist = self._sim_history
-
-            # Sample-and-hold Dynamics Context refresh (every `context_update_interval_steps` or on reset)
-            refresh_mask = torch.zeros(self.env.num_envs, dtype=torch.bool, device=self.device)
-            actor_fields: dict[str, torch.Tensor] = {"history": hist, "command": cmds}
-            if self.cfg.use_phase_clock_obs:
-                actor_fields["phase_clock"] = obs["phase_clock"]
-
-            if self.history_encoder is not None:
-                if self._enc_history is None:
-                    self._seed_histories(obs)
-                assert self._enc_history is not None and self._enc_valid_mask is not None and self._cached_z_dyn is not None
-                interval = max(1, int(self.cfg.encoder.context_update_interval_steps))
-                refresh_mask = self._ctx_need_refresh | (self._ctx_steps_since_refresh >= interval)
-                if refresh_mask.any():
-                    self.history_encoder.eval()
-                    idx = torch.nonzero(refresh_mask, as_tuple=False).squeeze(-1)
-                    with torch.autocast("cuda", torch.bfloat16, enabled=self._enc_history.is_cuda):
-                        z_new = self.history_encoder(self._enc_history[idx], self._enc_valid_mask[idx]).float()
-                    if self._ctx_smoother is not None:
-                        z_eff = self._ctx_smoother.push_and_compute(idx, z_new)
-                    else:
-                        z_eff = z_new
-                    self._cached_z_dyn[idx] = z_eff
-                    self._ctx_steps_since_refresh[idx] = 0
-                    self._ctx_need_refresh[idx] = False
-                if self._actor_uses_context:
-                    if self.fast_encoder is not None:
-                        self.fast_encoder.eval()
-                        L_f = self.fast_encoder.history_length
-                        with torch.autocast("cuda", torch.bfloat16, enabled=self._enc_history.is_cuda):
-                            z_fast = self.fast_encoder(
-                                self._enc_history[:, -L_f:, :],
-                                self._enc_valid_mask[:, -L_f:],
-                            ).float()
-                        actor_fields["context"] = torch.cat([self._cached_z_dyn, z_fast], dim=-1)
-                    else:
-                        actor_fields["context"] = self._cached_z_dyn
-
-            actor_td = TensorDict(actor_fields, batch_size=[self.env.num_envs], device=self.device)
-
-            self.actor.eval()
-            actions = self.actor(actor_td)
-            if add_exploration:
-                sigma = self._current_expl_std()
-                if sigma > 0.0:
-                    actions = torch.clamp(
-                        actions + sigma * torch.randn_like(actions),
-                        -self.cfg.env.action_bound,
-                        self.cfg.env.action_bound,
-                    )
+            actor_td, actions, refresh_mask = self._collect_compute_actions(
+                obs, add_exploration=add_exploration
+            )
 
             next_obs, rewards, terminated, truncated, extras = self.env.step(actions)
             dones = terminated | truncated
 
             # Store clean pre-step transition under the Fleet-ready Replay Data Contract
+            self._model_ver_buf.fill_(self.iteration)
             fields: dict[str, torch.Tensor] = {
                 "actor_obs": sim_actor,
                 "motor_torque": motor_torque,
@@ -455,15 +614,11 @@ class Q1SuperMimicRunner:
                 "prev_action": prev_action,
                 "command": cmds,
                 "state": curr_states,
-                "state_provenance": torch.full(
-                    (self.env.num_envs,), PROVENANCE_SIM_GT, dtype=torch.uint8, device=self.device
-                ),
+                "state_provenance": self._sim_prov_buf,
                 "timestamp": obs["timestamp"],
                 "episode_id": obs["episode_id"],
                 "robot_id": obs["robot_id"],
-                "model_version": torch.full(
-                    (self.env.num_envs,), self.iteration, dtype=torch.int32, device=self.device
-                ),
+                "model_version": self._model_ver_buf,
                 "terminated": terminated,
                 "truncated": truncated,
                 "context_refresh_anchor": refresh_mask,
@@ -475,20 +630,17 @@ class Q1SuperMimicRunner:
 
             self._advance_histories(next_obs, dones)
 
-            # Episode stats
-            self._ep_return += rewards
-            self._ep_len += 1
-            if dones.any():
-                done_ids = torch.nonzero(dones, as_tuple=False).squeeze(-1)
-                self._ep_returns_window.extend(self._ep_return[done_ids].cpu().tolist())
-                self._ep_lens_window.extend(self._ep_len[done_ids].cpu().tolist())
-                self._ep_falls += int(terminated[done_ids].sum().item())
-                self._ep_dones += int(done_ids.numel())
-                self._ep_return[done_ids] = 0.0
-                self._ep_len[done_ids] = 0.0
-                if len(self._ep_returns_window) > 512:
-                    self._ep_returns_window = self._ep_returns_window[-512:]
-                    self._ep_lens_window = self._ep_lens_window[-512:]
+            # Branchless GPU-side episode stats (zero CPU-GPU synchronization per step)
+            self._ep_return.add_(rewards)
+            self._ep_len.add_(1.0)
+            done_f = dones.to(dtype=torch.float64)
+            self._ep_ret_sum_gpu.add_((self._ep_return.to(dtype=torch.float64) * done_f).sum())
+            self._ep_len_sum_gpu.add_((self._ep_len.to(dtype=torch.float64) * done_f).sum())
+            self._ep_falls_gpu.add_((terminated & dones).long().sum())
+            self._ep_dones_gpu.add_(dones.long().sum())
+            zero_f = torch.zeros_like(self._ep_return)
+            self._ep_return = torch.where(dones, zero_f, self._ep_return)
+            self._ep_len = torch.where(dones, zero_f, self._ep_len)
 
             self.total_env_steps += self.env.num_envs
 
@@ -498,21 +650,24 @@ class Q1SuperMimicRunner:
             self.actor.train()
             self.actor.update_normalization(actor_td)
 
-            # Real velocity tracking RMSE telemetry on post-step state
+            # Real velocity tracking RMSE telemetry on post-step state (stays on GPU when sync_logs=False)
             post_rep = extras["post_step_rep_state"]
             v_b = post_rep[:, 4:7]
             w_b = post_rep[:, 7:10]
-            lin_rmse = torch.sqrt(((v_b[:, :2] - cmds[:, :2]) ** 2).mean()).item()
-            ang_rmse = torch.sqrt(((w_b[:, 2] - cmds[:, 2]) ** 2).mean()).item()
-            return {
-                "env_reward_rate": float(rewards.mean().item() / self.env.step_dt),
-                "env_lin_rmse": lin_rmse,
-                "env_ang_rmse": ang_rmse,
+            stats_gpu: dict[str, torch.Tensor] = {
+                "env_reward_rate": rewards.mean() / self.env.step_dt,
+                "env_lin_rmse": torch.sqrt(((v_b[:, :2] - cmds[:, :2]) ** 2).mean()),
+                "env_ang_rmse": torch.sqrt(((w_b[:, 2] - cmds[:, 2]) ** 2).mean()),
             }
+            if sync_logs:
+                return self._sync_scalar_dict(stats_gpu)
+            return stats_gpu
 
-    def update_step(self, train_policy: bool = True) -> dict[str, float]:
+    def update_step(
+        self, train_policy: bool = True, *, sync_logs: bool = True
+    ) -> dict[str, float] | dict[str, torch.Tensor]:
         """Run WM (+ TCN Encoder) update, optional AMP Discriminator update, and BPTT Policy update."""
-        logs: dict[str, float] = {}
+        logs_gpu: dict[str, torch.Tensor] = {}
         use_enc = self.history_encoder is not None
         use_fast = self.fast_encoder is not None and self.latent_dynamics is not None
         use_pair = use_enc and float(self.cfg.wm.consistency_loss_weight) > 0.0
@@ -545,23 +700,14 @@ class Q1SuperMimicRunner:
         ]
         wm_logs = self.wm_learner.update(wm_batches)
         self.total_wm_updates += self.cfg.wm.num_batches
-        for k, v in wm_logs.items():
-            logs[k] = float(v.item())
+        logs_gpu.update(wm_logs)
 
         # 2. Optional AMP Discriminator update on REAL consecutive env transitions
         if self.amp_learner is not None:
             amp_seq = self.replay_buffer.sample_amp_pairs(max(self.cfg.amp.batch_size * 2, 1024))
-            with torch.no_grad():
-                f_prev = extract_q1_amp_features_from_full_state(
-                    amp_seq["state_prev"], self.env.fk, self.env.default_joint_pos
-                )
-                f_next = extract_q1_amp_features_from_full_state(
-                    amp_seq["state_next"], self.env.fk, self.env.default_joint_pos
-                )
-            amp_logs = self.amp_learner.update(f_prev, f_next, amp_seq["command"])
+            amp_logs = self._run_amp_update(amp_seq)
             self.total_amp_updates += self.cfg.amp.updates_per_iter
-            for k, v in amp_logs.items():
-                logs[k] = float(v.item())
+            logs_gpu.update(amp_logs)
 
         # 3. BPTT Actor-Critic update (Encoders, Dynamics, LatentDynamics, AMP strictly frozen)
         if train_policy:
@@ -582,10 +728,11 @@ class Q1SuperMimicRunner:
             ]
             pol_logs = self.policy_learner.update(starts)
             self.total_policy_updates += self.cfg.policy.num_batches
-            for k, v in pol_logs.items():
-                logs[k] = float(v.item())
+            logs_gpu.update(pol_logs)
 
-        return logs
+        if sync_logs:
+            return self._sync_scalar_dict(logs_gpu)
+        return logs_gpu
 
     def save_checkpoint(self, tag: str = "latest", save_replay_override: bool | None = None) -> Path:
         do_save_replay = self.cfg.save_replay if save_replay_override is None else bool(save_replay_override)
@@ -658,12 +805,12 @@ class Q1SuperMimicRunner:
         # Warmup collection so ReplayBuffer has >= wm.horizon + 1 valid contiguous trajectories
         min_warmup = max(self.cfg.warmup_collect_steps, self.cfg.wm.horizon + self.cfg.history_length + 1)
         while self.replay_buffer.num_transitions < min_warmup:
-            self.collect_step(add_exploration=True)
+            self.collect_step(add_exploration=True, sync_logs=False)
 
         # Short WM (+ Encoder) warm-start before first BPTT policy update
         if self.iteration == 0 and self.cfg.wm_pretrain_iters > 0:
             for _ in range(self.cfg.wm_pretrain_iters):
-                self.update_step(train_policy=False)
+                self.update_step(train_policy=False, sync_logs=False)
             # Refresh cached z_dyn immediately after Encoder warm-start
             if self.history_encoder is not None:
                 self._ctx_need_refresh.fill_(True)
@@ -681,32 +828,49 @@ class Q1SuperMimicRunner:
         win_steps = 0
         win_wm = 0
         win_pol = 0
+        last_logs_gpu: dict[str, torch.Tensor | float] = {}
         last_logs: dict[str, float] = {}
         start_iter = self.iteration
 
         for it in range(start_iter + 1, self.cfg.max_iterations + 1):
             self.iteration = it
-            step_stats = self.collect_step(add_exploration=True)
+            step_stats = self.collect_step(add_exploration=True, sync_logs=False)
             win_steps += self.env.num_envs
 
             n_upd = should_train(it - start_iter)
             for _ in range(n_upd):
                 if self.replay_buffer.num_transitions < self.cfg.wm.horizon + 1:
                     continue
-                upd_logs = self.update_step(train_policy=True)
+                upd_logs = self.update_step(train_policy=True, sync_logs=False)
                 win_wm += self.cfg.wm.num_batches
                 win_pol += self.cfg.policy.num_batches
-                last_logs.update(upd_logs)
+                last_logs_gpu.update(upd_logs)
 
-            last_logs.update(step_stats)
+            last_logs_gpu.update(step_stats)
 
             if it % self.cfg.log_interval == 0 or it == self.cfg.max_iterations:
+                # Single batched GPU->CPU transfer for all scalar logs & episode accumulators
+                last_logs = self._sync_scalar_dict(last_logs_gpu)
+                ep_stats = torch.stack([
+                    self._ep_ret_sum_gpu.float(),
+                    self._ep_len_sum_gpu.float(),
+                    self._ep_falls_gpu.float(),
+                    self._ep_dones_gpu.float(),
+                ]).cpu().tolist()
+                ep_ret_sum, ep_len_sum, ep_falls_f, ep_dones_f = ep_stats
+                self._ep_ret_sum_gpu.zero_()
+                self._ep_len_sum_gpu.zero_()
+                self._ep_falls_gpu.zero_()
+                self._ep_dones_gpu.zero_()
+                ep_dones_i = int(round(ep_dones_f))
+                ep_falls_i = int(round(ep_falls_f))
+
                 now = time.time()
                 dt_win = max(now - t_win, 1e-6)
                 mem_mib = torch.cuda.max_memory_allocated() / (1024 ** 2) if torch.cuda.is_available() else 0.0
-                mean_ep_ret = sum(self._ep_returns_window) / len(self._ep_returns_window) if self._ep_returns_window else 0.0
-                mean_ep_len = sum(self._ep_lens_window) / len(self._ep_lens_window) if self._ep_lens_window else 0.0
-                fall_rate = self._ep_falls / max(self._ep_dones, 1)
+                mean_ep_ret = ep_ret_sum / ep_dones_i if ep_dones_i > 0 else 0.0
+                mean_ep_len = ep_len_sum / ep_dones_i if ep_dones_i > 0 else 0.0
+                fall_rate = ep_falls_i / max(ep_dones_i, 1)
 
                 rec = {
                     "iter": it,
