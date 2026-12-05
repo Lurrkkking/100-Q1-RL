@@ -455,9 +455,14 @@ def load_models_for_eval(ckpt_path: Path, device: str = "cuda:0"):
     env_d = cfg_d["env"]
 
     rew_dict = dict(env_d["reward"])
-    # Backward compatibility: legacy v1/v2/v3 checkpoints saved before `use_gait_phase_reward` existed
+    # Backward compatibility: legacy checkpoints saved before newer reward fields existed
     if "use_gait_phase_reward" not in rew_dict:
         rew_dict["use_gait_phase_reward"] = True
+    if "w_torso_vel_align" not in rew_dict:
+        rew_dict["w_torso_vel_align"] = 0.0
+    for k in ("w_torso_ori_xy", "w_torso_ang_vel_xy", "w_foot_impact"):
+        if k not in rew_dict:
+            rew_dict[k] = 0.0
     rew_cfg = Q1TaskRewardCfg(**rew_dict)
     env_cfg = Q1VelocityEnvCfg(
         num_envs=1,

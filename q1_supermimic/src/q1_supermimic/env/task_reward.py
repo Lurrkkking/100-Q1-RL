@@ -75,6 +75,10 @@ class Q1TaskRewardCfg:
     w_feet_ori: float = -1.0          # keep feet flat (penalize tiptoe/rolled ankles)
     w_feet_heading: float = -0.3      # keep toes aligned with torso heading
     w_feet_slip_soft: float = -0.5
+    w_torso_vel_align: float = -3.0   # align torso +X with velocity (forward=+v, backward=-v; lateral ungated)
+    w_torso_ori_xy: float = -4.0      # keep upper torso upright (pelvis + waist_roll)
+    w_torso_ang_vel_xy: float = -0.5  # penalize upper torso roll/pitch sway velocity
+    w_foot_impact: float = -2.0       # penalize heavy foot touchdown impact velocity near ground
 
     # Termination thresholds (shared by real hard termination and WM soft termination)
     min_base_height: float = 0.25
@@ -284,6 +288,38 @@ def compute_q1_task_reward(
     soft_contact = torch.sigmoid((0.018 - foot_sole_z) / 0.006)
     r_slip = cfg.w_feet_slip_soft * torch.sum(soft_contact * (foot_xy_spd ** 2), dim=-1)
 
+    # Torso heading vs velocity alignment (sagittal commands only; lateral sidestepping ungated):
+    # Forward (cmd_x > 0): torso +X aligns with +v_xy; Backward (cmd_x < 0): torso +X aligns with -v_xy.
+    v_xy_norm = torch.sqrt(v_b[..., 0] ** 2 + v_b[..., 1] ** 2 + 1e-6)
+    v_hat_x = v_b[..., 0] / v_xy_norm
+    v_hat_y = v_b[..., 1] / v_xy_norm
+    waist_yaw = qj[..., 13]
+    f_torso_x = torch.cos(waist_yaw)
+    f_torso_y = torch.sin(waist_yaw)
+    abs_cx = torch.abs(cmd[..., 0])
+    abs_cy = torch.abs(cmd[..., 1])
+    sagittal_gate = torch.sigmoid((abs_cx - 0.15) / 0.05) * torch.sigmoid((abs_cx - 1.2 * abs_cy) / 0.08)
+    speed_gate = torch.sigmoid((v_xy_norm - 0.12) / 0.05)
+    dir_sign = torch.tanh(cmd[..., 0] / 0.10)
+    cos_align = dir_sign * (f_torso_x * v_hat_x + f_torso_y * v_hat_y)
+    r_torso_vel_align = cfg.w_torso_vel_align * sagittal_gate * speed_gate * (1.0 - cos_align)
+
+    # Upper torso uprightness & anti-sway (exact pelvis + waist_roll kinematics)
+    waist_roll = qj[..., 12]
+    dq_waist_roll = vj[..., 12]
+    c_wr, s_wr = torch.cos(waist_roll), torch.sin(waist_roll)
+    torso_gx = g_b[..., 0]
+    torso_gy = g_b[..., 1] * c_wr + g_b[..., 2] * s_wr
+    r_torso_ori = cfg.w_torso_ori_xy * (torso_gx ** 2 + torso_gy ** 2)
+    torso_wx = w_b[..., 0] + dq_waist_roll
+    torso_wy = w_b[..., 1] * c_wr + w_b[..., 2] * s_wr
+    r_torso_wxy = cfg.w_torso_ang_vel_xy * (torso_wx ** 2 + torso_wy ** 2)
+
+    # Soft foot touchdown impact penalty (differentiable proxy for heavy contact force)
+    near_ground_impact = torch.sigmoid((0.025 - foot_sole_z) / 0.008)
+    down_vel = (-feet_vel_w[..., 2]).clamp(min=0.0)
+    r_foot_impact = cfg.w_foot_impact * torch.sum(near_ground_impact * (down_vel ** 2), dim=-1)
+
     # Smooth anti-double-flight penalty: zero whenever at least one foot is within 1.2 cm of ground
     min_foot_z = torch.minimum(foot_sole_z[..., 0], foot_sole_z[..., 1])
     flight_excess = (min_foot_z - 0.012).clamp(min=0.0)
@@ -293,7 +329,8 @@ def compute_q1_task_reward(
         r_lin + r_ang + r_upright + r_alive + r_swing + r_stand
         + r_height + r_vz + r_wxy + r_double_flight
         + r_act_rate + r_jlim + r_posture + r_jvel
-        + r_feet_dist + r_feet_ori + r_feet_heading + r_slip
+        + r_feet_dist + r_feet_ori + r_feet_heading + r_slip + r_torso_vel_align
+        + r_torso_ori + r_torso_wxy + r_foot_impact
     )
     reward = dt * total_rate
     terms = {
@@ -315,5 +352,9 @@ def compute_q1_task_reward(
         "feet_ori": dt * r_feet_ori,
         "feet_heading": dt * r_feet_heading,
         "feet_slip_soft": dt * r_slip,
+        "torso_vel_align": dt * r_torso_vel_align,
+        "torso_ori_xy": dt * r_torso_ori,
+        "torso_ang_vel_xy": dt * r_torso_wxy,
+        "foot_impact": dt * r_foot_impact,
     }
     return reward, terms

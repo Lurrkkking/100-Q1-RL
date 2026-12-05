@@ -14,15 +14,12 @@ from q1_supermimic.amp.amp_features import (
 from q1_supermimic.assets.q1_asset import Q1_CANONICAL_JOINT_NAMES, Q1_DEFAULT_JOINT_ANGLES
 
 # Curated clean Q1 nominal locomotion reference clips (50 Hz, aligned to Q1_DEFAULT_JOINT_ANGLES)
-# covering standing (0 m/s), walking (~0.37 m/s), and moderate jogging (~0.94 m/s) for vx in [0, 1.0].
-# Excluded after visual+numeric audit:
-#   - stand_ref_motion_final_amp_q1.pt: narrow foot spacing (~0.088 m) conflicts with min_feet_lat_dist=0.10 m.
-#   - run_stage1_amp_q1_BG_Moderate_speed_running_00168_1s_5p5s.pt: high-speed sprint (up to 2.37 m/s, |wz|=2.79)
-#     outside nominal walking command range [-0.5, 1.0] m/s.
+# Walk-only + stand reference set (all running clips excluded per V2.1 natural-gait refinement):
+#   - standv2_final_amp_q1.pt: natural standing (0 m/s)
+#   - walk_ref_motion_final_amp_q1.pt: natural human-like walking (~0.37 m/s)
 DEFAULT_Q1_AMP_PATHS: tuple[str, ...] = (
     "/root/autodl-tmp/supermimic_ws/env_runtime/datasets/q1_amp/standv2_final_amp_q1.pt",
     "/root/autodl-tmp/supermimic_ws/env_runtime/datasets/q1_amp/walk_ref_motion_final_amp_q1.pt",
-    "/root/autodl-tmp/Humanoid-Goalkeeper-finetune/legged_gym/resources/datasets/q1_goalkeeper/run_stage1_amp_q1_BG_Moderate_speed_running_00001_2s_5s.pt",
 )
 
 
