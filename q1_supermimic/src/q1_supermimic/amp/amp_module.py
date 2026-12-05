@@ -175,6 +175,8 @@ class AMPLearner:
         n_avail = int(real_cmd.shape[0])
         u = self.cfg.updates_per_iter
         bs = self.cfg.batch_size
+        if n_avail == 0:
+            return torch.empty((u, 0), dtype=torch.long, device=self.device)
         if not self.cfg.command_gating:
             return torch.randint(n_avail, (u, bs), device=self.device)
         with torch.no_grad():

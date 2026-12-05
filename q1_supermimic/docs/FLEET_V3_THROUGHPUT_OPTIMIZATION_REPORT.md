@@ -3,8 +3,8 @@
 **Date**: 2026-12-05  
 **Hardware**: NVIDIA GeForce RTX 4090 D (24 GiB, sm_89) | 4096 parallel envs (MuJoCo Warp / mjlab)  
 **Baseline Reference**: `main` @ `f4c2981` (`q1_fleet_v3_slowfast_10000`, `~555.3 ms/iter`, `~7,342 trans/s`, `93.0 min / 10k iters`)  
-**Phase A Branch (Zero Algorithm Change)**: `perf/fleet-v3-throughput` @ `eb292a3`  
-**Independent RF=16 Experiment Branch**: `exp/fleet-v3-fast-rf16` @ `774aa99` *(strictly excluded from Phase A accounting)*
+**Phase A Branch (Zero Algorithm Change)**: `perf/fleet-v3-throughput` (core code `eb292a3`, report `a245791`, plus AMP empty-batch closeout fix merged via `--no-ff` into `main`)  
+**Independent RF=16 Experiment Branch**: `exp/fleet-v3-fast-rf16` @ `774aa99` *(retained as future scratch candidate; NOT merged into `main` and strictly excluded from Phase A accounting)*
 
 ---
 
@@ -124,7 +124,7 @@ Executed via [`verify_throughput_gates.py`](file:///root/autodl-tmp/supermimic_w
 | **Gate 5** | Replay Cache & Sampling | Wraparound generation monotonic, `link_ok/bad_csum` exact match, fixed-seed WM & Policy batch exact match, `invalidate_cache()` & `reset()` verified | **PASS** |
 | **Gate 6** | CUDA Graph Lifetime, RNG & Fallback | All 3 graphs captured (`WM/Policy/Collection`), Philox RNG distinct across replays, `add_exploration=False` exact `0.0` noise, `0` `_orig_mod` keys in `state_dict`, eager fallback verified | **PASS** |
 | **Gate 7** | V2a & V3 Regression (`verify_fleet_v3.py`) | V3 A1–A8 PASS (causality, RF, replay, BPTT, 3-model ONNX `diff <= 6.1e-7`); V2a regression PASS (`fall=0.0, vx_rmse=0.0477`, 2-model ONNX `diff <= 5.4e-7`) | **PASS** |
-| **Gate 8** | 200-iter Scratch Learning Curve (4096 envs, seed=42) | Baseline `147.0s (6,076/s)` vs Phase A `63.0s (13,885/s, 2.29x)`: iter 200 `WM 0.0091 vs 0.0114`, `Env_r 1.21 vs 1.17`, `vRMSE 0.289 vs 0.276`, `L_fast 0.0801 vs 0.0832` | **PASS** |
+| **Gate 8** | 200-iter Scratch Learning Curve (4096 envs, seed=42) | Steady (`it 50..200`, excl. warmup/capture): `6,075.9 → 13,884.7/s (2.29x)`; formal 200 iters (`200*4096 / loop_wall`): `141.66s (5,782.9/s) → 60.49s (13,542.7/s, 2.34x)`; full `run()` outer wall incl. reset + 16 warmup steps + 10 WM pretrain iters (`884,736 steps`): `147.02s (6,017.8/s) → 63.01s (14,041.2/s, 2.33x)`. Matched curves: `Env_r 1.21 vs 1.17`, `vRMSE 0.289 vs 0.276`, `L_fast 0.0801 vs 0.0832` | **PASS** |
 | **Gate 9** | Fast Context Collapse Diagnostics (200-iter Phase A) | `8/8` active dims (`dim_std min=0.088, mean=0.1456, max=0.3116`, matches baseline iter-200 `zFStd=0.140`), `gnF=0.0083`, `z_step_diff_l2=0.275`, `0` NaN/Inf | **PASS** |
 
 *Note on Gate 9 script threshold*: The automated script initially set an arbitrary `dim_std_mean > 0.15` threshold while iter-200 scratch training naturally passes through `zFStd ~ 0.140` in both baseline (`0.140`) and Phase A (`0.139` train / `0.1456` eval) before rising to `~0.50` by iter 1000+. All collapse criteria (`8/8` active dims, positive non-zero `gnF=0.0083 > baseline 0.0061`, `z_step_diff_l2=0.275`, zero NaN/Inf) are fully healthy.
@@ -174,8 +174,31 @@ Changing **only** `FastEncoderCfg.stem_kernel_size: 3 -> 2` yields `RF = 2 + 2*(
 - [`amp_module.py`](file:///root/autodl-tmp/supermimic_ws/q1_supermimic/src/q1_supermimic/amp/amp_module.py): Branchless GPU `select_real_indices()` (`torch.multinomial`) and `update_preselected()`.
 - [`q1_runner.py`](file:///root/autodl-tmp/supermimic_ws/q1_supermimic/src/q1_supermimic/algo/q1_runner.py): GPU-side episode accumulators, deferred `sync_logs` batched transfer, pre-filtered batched compiled AMP FK, and P1 Collection CUDA Graph (`use_collection_cuda_graph: bool = True`, `collection_graph_captured` property).
 
-### 7.2 Explicitly Excluded Scope & Limitations
+### 7.2 Closeout Verification Audits (Pre-Merge)
+
+Recorded in [`closeout_checks.json`](file:///root/autodl-tmp/supermimic_ws/env_runtime/runs/fleet_v3/throughput_bench/closeout_checks.json):
+
+1. **AMP Pre-Filter Edge Cases (`AMPLearner.select_real_indices` & `Q1SuperMimicRunner._run_amp_update`)**:
+   - `valid >= 32`: samples strictly within `command_gate > 0.5` subset (**PASS**).
+   - `0 < valid < 32` (10/256 valid): falls back cleanly to uniform sampling over all 256 pairs (**PASS**).
+   - `valid == 0` (`n_avail = 256`): falls back cleanly to uniform sampling over all 256 pairs with finite loss (**PASS**).
+   - `n_avail == 0` (completely empty batch): returns exact zero log dict without touching `amp.normalizer` or discriminator weights (**PASS** — fixed during closeout audit).
+2. **Interleaved A3a vs A3b Benchmark (`use_collection_cuda_graph` Default Decision)**:
+   - 5 interleaved pairs × 20 iters (100 steady-state iters each on the same runner, eliminating host contention drift):
+     - **A3a (`use_collection_cuda_graph=False`)**: `median=319.76 ms`, `p95=339.48 ms`, `mean=291.98 ms` (`14,028.5/s`), `collect_step mean=20.64 ms`.
+     - **A3b (`use_collection_cuda_graph=True`)**: `median=315.10 ms (-4.66 ms)`, `p95=334.28 ms (-5.20 ms)`, `mean=288.59 ms (-3.38 ms, 14,193.1/s)`, `collect_step mean=19.46 ms (-1.18 ms)`.
+   - **Decision**: Keep both `use_torch_compile: bool = True` and `use_collection_cuda_graph: bool = True` as defaults with clean eager fallbacks.
+3. **200-Iter Real Training Accounting Breakdown**:
+   - Outer `wall_s` (`147.02 s -> 63.01 s`) includes `env.reset()`, `16` `warmup_collect_steps`, `10` `wm_pretrain_iters`, CUDA Graph capture/Inductor cache load, and all `200` formal training iterations (`884,736` total env steps).
+   - Inner loop `final_iter_wall_s` (`141.66 s -> 60.49 s`) covers iterations `1..200` including initial graph capture (`5.36 s` baseline / `2.52 s` Phase A spent in reset + warmup + pretrain).
+   - `steady_mean_tps` (`6,075.9 -> 13,884.7/s`) averages windows `iter 50..200` (excluding warmup, pretrain, and first-window capture).
+
+### 7.3 Explicitly Excluded Scope, Limitations & Next-Phase Shift (Persistent Learner)
 
 - **Excluded by design** (not modified): Shared Causal Trunk, Depthwise-Separable Conv, batch size / replay ratio / optimizer step count changes, upstream `supermimic` repository.
 - **First-run cold compile latency**: On a fresh container with an empty TorchInductor cache, the first run incurs ~150 s one-time Triton compilation during warmup (subsequent runs reuse the disk cache in ~36 s). Can be bypassed for tiny debug scripts via `use_torch_compile=False`.
 - **Remaining irreducible compute (~256 ms/iter)**: WM 6× Conv+MLP+Muon (`143.7 ms`), Policy 21× Muon + 24-step compiled BPTT (`53.7 ms`), Replay gather (`19.6 ms`), MuJoCo Warp physics (`13.1 ms`), and AMP (`9.3 ms`).
+- **Next-Phase Focus (Few-Shot Continual RL / Persistent Learner)**:
+  - Stop further network-architecture and 10k-scratch throughput tuning.
+  - Shift performance engineering to a **Persistent Learner** architecture where models, optimizers, replay buffer, and CUDA Graphs stay resident in VRAM to ingest small real/sim deltas (e.g., **3,000 new transitions**) and immediately execute WM-only updates and conservative Actor updates.
+  - Future benchmarks will report not only simulation `transitions/s`, but also per-stage **3,000-transition adaptation latency**: replay ingestion, WM update, conservative Actor update, validation, checkpoint/ONNX export, and end-to-end adaptation wall-clock.

@@ -443,7 +443,13 @@ class Q1SuperMimicRunner:
     def _run_amp_update(self, amp_seq: TensorDict) -> dict[str, torch.Tensor]:
         """Filter/sample covered AMP pairs BEFORE running a single batched compiled FK pass."""
         assert self.amp_learner is not None
+        if amp_seq["command"].shape[0] == 0:
+            zero = torch.zeros((), device=self.device)
+            return {"AMP/loss": zero, "AMP/gp": zero, "AMP/expert_logit": zero, "AMP/agent_logit": zero}
         idx = self.amp_learner.select_real_indices(amp_seq["command"])  # (U, bs)
+        if idx.numel() == 0:
+            zero = torch.zeros((), device=self.device)
+            return {"AMP/loss": zero, "AMP/gp": zero, "AMP/expert_logit": zero, "AMP/agent_logit": zero}
         U, bs = idx.shape
         flat_idx = idx.reshape(-1)
         s_prev = amp_seq["state_prev"][flat_idx]
