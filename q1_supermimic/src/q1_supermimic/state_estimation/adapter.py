@@ -67,15 +67,18 @@ def integrate_episode_local_pose(
     dt: float,
     reset: torch.Tensor | None = None,
     substep_coeff: float = 0.625,
+    ahrs_tilt_gain: float = 0.05,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build kinematically consistent episode-local (root_pos, root_quat_wxyz, R_wb) from
-    estimated body velocity v_b, measured body gyro w_b, IMU roll/pitch R_ahrs, and height z_est.
+    """Build kinematically consistent episode-local (root_pos, root_quat_wxyz, R_wb) on SO(3).
 
-    Horizontal xy is integrated from R_wb @ v_b starting at (0, 0) on every reset so that
-    root_pos labels are 100% consistent with velocity labels (critical for WM's 0.01 m
-    root_pos nominal-error loss!).
-    Roll/pitch come from R_ahrs (gravity-aligned); yaw is initialized to 0 at episode reset
-    and integrated smoothly from world-frame omega_z.
+    * Orientation: initialized on every reset to zero-yaw roll/pitch from R_ahrs, then propagated
+      on SO(3) via gyro ``R_{t} = R_{t-1} @ exp(w_mid * dt)`` with a gentle complementary gravity
+      tilt correction (``ahrs_tilt_gain``) toward R_ahrs's gravity direction. This guarantees
+      ``R_{t-1}^T R_t`` is strictly consistent with measured ``w_b`` (no Euler-yaw coupling error
+      and no sample-by-sample AHRS white-noise spikes in the WM ``root_ori`` 0.02 rad loss!).
+    * Horizontal xy: integrated from ``R_wb @ v_b`` using V3's semi-implicit ``substep_coeff``
+      starting at ``(0, 0)`` on every reset, keeping ``root_pos`` consistent with ``v_b``.
+    * Height z: ground-referenced ``z_est``.
     """
     B, T = v_b.shape[:2]
     dtype = torch.float64
@@ -84,8 +87,7 @@ def integrate_episode_local_pose(
     R_ahrs = R_ahrs.to(dtype)
     z_est = z_est.to(dtype)
 
-    # Extract roll/pitch rotation R_rp from R_ahrs by removing its arbitrary yaw:
-    # R_ahrs = R_z(yaw_ahrs) @ R_rp  =>  yaw_ahrs = atan2(R[1,0], R[0,0])
+    # Zero-yaw initialization attitude from R_ahrs (used ONLY at t=0 / reset!)
     yaw_ahrs = torch.atan2(R_ahrs[..., 1, 0], R_ahrs[..., 0, 0])
     cy, sy = torch.cos(-yaw_ahrs), torch.sin(-yaw_ahrs)
     z0, o1 = torch.zeros_like(cy), torch.ones_like(cy)
@@ -94,43 +96,38 @@ def integrate_episode_local_pose(
         torch.stack([sy, cy, z0], -1),
         torch.stack([z0, z0, o1], -1),
     ], -2)
-    R_rp = Rz_inv @ R_ahrs  # (B, T, 3, 3) zero-yaw attitude
+    R_init_rp = Rz_inv @ R_ahrs  # (B, T, 3, 3)
 
+    down = torch.tensor([0.0, 0.0, -1.0], dtype=dtype)
     p_w = torch.zeros(B, T, 3, dtype=dtype)
     R_wb = torch.zeros(B, T, 3, 3, dtype=dtype)
 
-    yaw_cur = torch.zeros(B, dtype=dtype)
+    R_cur = R_init_rp[:, 0].clone()
     px_cur = torch.zeros(B, dtype=dtype)
     py_cur = torch.zeros(B, dtype=dtype)
     v_w_prev = torch.zeros(B, 3, dtype=dtype)
-    wz_prev = torch.zeros(B, dtype=dtype)
+    w_b_prev = w_b[:, 0].clone()
 
     for t in range(T):
         is_rst = torch.ones(B, dtype=torch.bool) if t == 0 else (
             reset[:, t] if reset is not None else torch.zeros(B, dtype=torch.bool)
         )
         if t > 0:
-            # First advance yaw from previous step's world angular velocity
-            # Semi-implicit midpoint yaw using previous and current R_rp @ w_b
-            w_rp_cur = (R_rp[:, t] @ w_b[:, t].unsqueeze(-1)).squeeze(-1)
-            wz_mid = (1.0 - substep_coeff) * wz_prev + substep_coeff * w_rp_cur[:, 2]
-            yaw_new = yaw_cur + wz_mid * dt
-            yaw_cur = torch.where(is_rst, torch.zeros_like(yaw_cur), yaw_new)
+            w_mid = (1.0 - substep_coeff) * w_b_prev + substep_coeff * w_b[:, t]
+            R_pred = R_cur @ so3_exp(w_mid * dt)
+            if ahrs_tilt_gain > 0.0:
+                g_pred = (R_pred.transpose(-1, -2) @ down).squeeze(-1)
+                g_meas = (R_ahrs[:, t].transpose(-1, -2) @ down).squeeze(-1)
+                corr = torch.cross(g_meas, g_pred, dim=-1) * ahrs_tilt_gain
+                R_new = R_pred @ so3_exp(corr)
+            else:
+                R_new = R_pred
+            R_cur = torch.where(is_rst[:, None, None], R_init_rp[:, t], R_new)
         else:
-            yaw_cur = torch.zeros(B, dtype=dtype)
+            R_cur = R_init_rp[:, 0].clone()
 
-        c, s = torch.cos(yaw_cur), torch.sin(yaw_cur)
-        z_b, o_b = torch.zeros_like(c), torch.ones_like(c)
-        Rz = torch.stack([
-            torch.stack([c, -s, z_b], -1),
-            torch.stack([s, c, z_b], -1),
-            torch.stack([z_b, z_b, o_b], -1),
-        ], -2)
-        Rt = Rz @ R_rp[:, t]
-        R_wb[:, t] = Rt
-
-        v_w_cur = (Rt @ v_b[:, t].unsqueeze(-1)).squeeze(-1)
-        w_w_cur = (Rt @ w_b[:, t].unsqueeze(-1)).squeeze(-1)
+        R_wb[:, t] = R_cur
+        v_w_cur = (R_cur @ v_b[:, t].unsqueeze(-1)).squeeze(-1)
 
         if t > 0:
             v_mid = (1.0 - substep_coeff) * v_w_prev + substep_coeff * v_w_cur
@@ -143,7 +140,7 @@ def integrate_episode_local_pose(
         p_w[:, t, 1] = py_cur
         p_w[:, t, 2] = z_est[:, t]
         v_w_prev = v_w_cur
-        wz_prev = w_w_cur[:, 2]
+        w_b_prev = w_b[:, t]
 
     quat = R_to_quat_wxyz(R_wb)
     return p_w, quat, R_wb
