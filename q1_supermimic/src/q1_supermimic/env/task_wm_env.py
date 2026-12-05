@@ -55,6 +55,7 @@ class TaskWorldModelEnv:
         use_phase_clock_obs: bool = False,
         actor_uses_context: bool = False,
         latent_dynamics: FastLatentDynamics | None = None,
+        use_torch_compile: bool = True,
     ) -> None:
         self.dynamics = dynamics
         self.latent_dynamics = latent_dynamics
@@ -80,6 +81,84 @@ class TaskWorldModelEnv:
             else 0.0
         )
         self.max_step_reward = self.max_task_step_reward + self.max_amp_step_reward
+
+        # Pure-PyTorch kernel fusion (zero algorithm/param/state_dict change; CUDA-graph safe)
+        self.use_torch_compile = bool(use_torch_compile) and default_joint_pos.is_cuda
+        if self.use_torch_compile:
+            self._step_dyn_sf_fn = torch.compile(self._step_dyn_sf_impl, mode="default")
+            self._step_dyn_v2_fn = torch.compile(self._step_dyn_v2_impl, mode="default")
+            self._step_kin_rew_fn = torch.compile(self._step_kin_rew_impl, mode="default")
+            self._reset_amp_feat_fn = torch.compile(self._reset_amp_feat_impl, mode="default")
+        else:
+            self._step_dyn_sf_fn = self._step_dyn_sf_impl
+            self._step_dyn_v2_fn = self._step_dyn_v2_impl
+            self._step_kin_rew_fn = self._step_kin_rew_impl
+            self._reset_amp_feat_fn = self._reset_amp_feat_impl
+
+    def _step_dyn_sf_impl(
+        self,
+        rep_curr: torch.Tensor,
+        actions: torch.Tensor,
+        aux_curr: torch.Tensor,
+        z_slow: torch.Tensor,
+        z_fast_curr: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        assert self.latent_dynamics is not None
+        ctx_curr = torch.cat([z_slow, z_fast_curr], dim=-1)
+        next_aux, next_rep = self.dynamics(rep_curr, actions, aux_curr, ctx_curr)
+        next_z_fast = self.latent_dynamics(rep_curr, actions, z_slow, z_fast_curr)
+        return next_aux, next_rep, next_z_fast
+
+    def _step_dyn_v2_impl(
+        self,
+        rep_curr: torch.Tensor,
+        actions: torch.Tensor,
+        aux_curr: torch.Tensor,
+        sim_ctx: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.dynamics(rep_curr, actions, aux_curr, sim_ctx)
+
+    def _reset_amp_feat_impl(self, aux_state: torch.Tensor, rep_state: torch.Tensor) -> torch.Tensor:
+        return extract_q1_amp_features(aux_state, rep_state, self.fk, self.default_joint_pos)
+
+    def _step_kin_rew_impl(
+        self,
+        aux_state: torch.Tensor,
+        rep_state: torch.Tensor,
+        actions: torch.Tensor,
+        last_actions: torch.Tensor,
+        commands: torch.Tensor,
+        gait_phase: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        body_kin = compute_q1_fk_bodies(aux_state, rep_state, self.fk)
+        term_prob = compute_q1_soft_termination(rep_state, self.reward_cfg)
+        task_reward, _ = compute_q1_task_reward(
+            aux_state=aux_state,
+            rep_state=rep_state,
+            action=actions,
+            last_action=last_actions,
+            cmd=commands,
+            fk=self.fk,
+            default_joint_pos=self.default_joint_pos,
+            soft_joint_pos_limits=self.soft_joint_pos_limits,
+            posture_weights=self.posture_weights,
+            cfg=self.reward_cfg,
+            dt=self.dt,
+            body_kinematics=body_kin,
+            gait_phase=gait_phase,
+        )
+        curr_amp_feat = (
+            extract_q1_amp_features(
+                aux_state,
+                rep_state,
+                self.fk,
+                self.default_joint_pos,
+                body_kinematics=body_kin,
+            )
+            if self.amp_enabled
+            else None
+        )
+        return task_reward, term_prob, curr_amp_feat
 
     @property
     def amp_enabled(self) -> bool:
@@ -111,9 +190,7 @@ class TaskWorldModelEnv:
             self.gait_phase = torch.zeros(full_states.shape[0], device=full_states.device)
 
         if self.amp_enabled:
-            self._prev_amp_feat = extract_q1_amp_features(
-                self.aux_state, self.rep_state, self.fk, self.default_joint_pos
-            ).detach()
+            self._prev_amp_feat = self._reset_amp_feat_fn(self.aux_state, self.rep_state).detach()
         else:
             self._prev_amp_feat = None
 
@@ -131,55 +208,36 @@ class TaskWorldModelEnv:
         """
         if self.latent_dynamics is not None:
             assert self.z_slow is not None and self.z_fast is not None
-            rep_curr = self.rep_state
-            aux_curr = self.aux_state
-            z_fast_curr = self.z_fast
-            ctx_curr = torch.cat([self.z_slow, z_fast_curr], dim=-1)
             # Both transitions MUST consume the exact same timestep (rep_curr, actions, z_slow, z_fast_curr)
-            next_aux, next_rep = self.dynamics(rep_curr, actions, aux_curr, ctx_curr)
-            next_z_fast = self.latent_dynamics(rep_curr, actions, self.z_slow, z_fast_curr)
+            next_aux, next_rep, next_z_fast = self._step_dyn_sf_fn(
+                self.rep_state, actions, self.aux_state, self.z_slow, self.z_fast
+            )
             self.aux_state = next_aux
             self.rep_state = next_rep
             # Preserve complete BPTT gradient path (NEVER detach predicted z_fast!)
             self.z_fast = next_z_fast
             self.sim_ctx = torch.cat([self.z_slow, self.z_fast], dim=-1)
         else:
-            self.aux_state, self.rep_state = self.dynamics(
+            self.aux_state, self.rep_state = self._step_dyn_v2_fn(
                 self.rep_state, actions, self.aux_state, self.sim_ctx
             )
         self.joint_state = self.representation.joint_state(self.rep_state)
 
-        # Single differentiable FK pass shared by task reward and AMP features
-        body_kin = compute_q1_fk_bodies(self.aux_state, self.rep_state, self.fk)
         if self.reward_cfg.use_gait_phase_reward or self.use_phase_clock_obs:
             self.gait_phase = (self.gait_phase + self.reward_cfg.gait_freq * self.dt) % 1.0
 
-        term_prob = compute_q1_soft_termination(self.rep_state, self.reward_cfg)
-        task_reward, _ = compute_q1_task_reward(
-            aux_state=self.aux_state,
-            rep_state=self.rep_state,
-            action=actions,
-            last_action=self.last_actions,
-            cmd=self.commands,
-            fk=self.fk,
-            default_joint_pos=self.default_joint_pos,
-            soft_joint_pos_limits=self.soft_joint_pos_limits,
-            posture_weights=self.posture_weights,
-            cfg=self.reward_cfg,
-            dt=self.dt,
-            body_kinematics=body_kin,
-            gait_phase=self.gait_phase if self.reward_cfg.use_gait_phase_reward else None,
+        # Single fused differentiable FK + soft termination + task reward + AMP features pass
+        task_reward, term_prob, curr_amp_feat = self._step_kin_rew_fn(
+            self.aux_state,
+            self.rep_state,
+            actions,
+            self.last_actions,
+            self.commands,
+            self.gait_phase if self.reward_cfg.use_gait_phase_reward else None,
         )
 
         if self.amp_enabled:
-            assert self.amp_module is not None and self._prev_amp_feat is not None
-            curr_amp_feat = extract_q1_amp_features(
-                self.aux_state,
-                self.rep_state,
-                self.fk,
-                self.default_joint_pos,
-                body_kinematics=body_kin,
-            )
+            assert self.amp_module is not None and self._prev_amp_feat is not None and curr_amp_feat is not None
             amp_reward = self.amp_module.compute_reward(
                 self._prev_amp_feat, curr_amp_feat, self.commands, self.dt
             )

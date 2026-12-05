@@ -165,27 +165,36 @@ class AMPLearner:
             weight_decay=cfg.weight_decay,
         )
 
-    def update(
-        self,
-        real_prev_feat: torch.Tensor,
-        real_next_feat: torch.Tensor,
-        real_cmd: torch.Tensor,
-    ) -> dict[str, torch.Tensor]:
-        """Run ``updates_per_iter`` discriminator steps on real transitions vs expert pairs.
+    def select_real_indices(self, real_cmd: torch.Tensor) -> torch.Tensor:
+        """Select ``(updates_per_iter, batch_size)`` indices over covered real samples with ZERO host sync.
 
-        ``real_prev_feat``, ``real_next_feat``: ``(N, 78)`` detached real-env AMP features.
-        ``real_cmd``: ``(N, 3)`` real-env commands (used to filter to covered regime if gating enabled).
+        Mathematically identical to filtering ``mask = command_gate(real_cmd) > 0.5`` when
+        ``mask.sum() >= 32`` and uniformly sampling with replacement; falls back to uniform
+        sampling over all ``N`` samples when fewer than 32 pass the command gate.
         """
-        # Filter real samples to covered command regime when command_gating is active
-        if self.cfg.command_gating:
-            with torch.no_grad():
-                mask = self.amp.command_gate(real_cmd) > 0.5
-            if mask.sum().item() >= 32:
-                real_prev_feat = real_prev_feat[mask]
-                real_next_feat = real_next_feat[mask]
+        n_avail = int(real_cmd.shape[0])
+        u = self.cfg.updates_per_iter
+        bs = self.cfg.batch_size
+        if not self.cfg.command_gating:
+            return torch.randint(n_avail, (u, bs), device=self.device)
+        with torch.no_grad():
+            mask = self.amp.command_gate(real_cmd) > 0.5
+            use_filtered = mask.sum() >= 32
+            weights = torch.where(
+                use_filtered,
+                mask.float(),
+                torch.ones(n_avail, device=self.device, dtype=torch.float32),
+            )
+            flat_idx = torch.multinomial(weights, num_samples=u * bs, replacement=True)
+            return flat_idx.view(u, bs)
 
-        n_avail = real_prev_feat.shape[0]
-        if n_avail == 0:
+    def update_preselected(
+        self,
+        a_prev_batches: torch.Tensor,
+        a_next_batches: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        """Run ``updates_per_iter`` discriminator steps on pre-selected ``(U, bs, 78)`` real feature batches."""
+        if a_prev_batches.numel() == 0:
             zero = torch.zeros((), device=self.device)
             return {"AMP/loss": zero, "AMP/gp": zero, "AMP/expert_logit": zero, "AMP/agent_logit": zero}
 
@@ -193,11 +202,10 @@ class AMPLearner:
         self.amp.discriminator.requires_grad_(True)
 
         losses, gps, exp_logits, agt_logits = [], [], [], []
-        bs = self.cfg.batch_size
-        for _ in range(self.cfg.updates_per_iter):
-            idx = torch.randint(n_avail, (bs,), device=self.device)
-            a_prev = real_prev_feat[idx].detach()
-            a_next = real_next_feat[idx].detach()
+        bs = int(a_prev_batches.shape[1])
+        for u_idx in range(a_prev_batches.shape[0]):
+            a_prev = a_prev_batches[u_idx].detach()
+            a_next = a_next_batches[u_idx].detach()
             e_pair = self.dataset.sample(bs)
             e_prev, e_next = e_pair[:, : Q1_AMP_FEATURE_DIM], e_pair[:, Q1_AMP_FEATURE_DIM:]
 
@@ -245,3 +253,21 @@ class AMPLearner:
             "AMP/expert_logit": torch.stack(exp_logits).mean(),
             "AMP/agent_logit": torch.stack(agt_logits).mean(),
         }
+
+    def update(
+        self,
+        real_prev_feat: torch.Tensor,
+        real_next_feat: torch.Tensor,
+        real_cmd: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        """Run ``updates_per_iter`` discriminator steps on real transitions vs expert pairs.
+
+        ``real_prev_feat``, ``real_next_feat``: ``(N, 78)`` detached real-env AMP features.
+        ``real_cmd``: ``(N, 3)`` real-env commands (used to filter to covered regime if gating enabled).
+        """
+        n_avail = real_prev_feat.shape[0]
+        if n_avail == 0:
+            zero = torch.zeros((), device=self.device)
+            return {"AMP/loss": zero, "AMP/gp": zero, "AMP/expert_logit": zero, "AMP/agent_logit": zero}
+        idx = self.select_real_indices(real_cmd)  # (U, bs)
+        return self.update_preselected(real_prev_feat[idx], real_next_feat[idx])
