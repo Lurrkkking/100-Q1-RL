@@ -90,6 +90,7 @@ class ExperiencePool:
         truncated: torch.Tensor | None = None,
         conf: torch.Tensor | None = None,
         valid: torch.Tensor | None = None,
+        sample_valid: torch.Tensor | None = None,
         timestamp: torch.Tensor | None = None,
         episode_id: torch.Tensor | None = None,
         context_refresh_anchor: torch.Tensor | None = None,
@@ -150,6 +151,14 @@ class ExperiencePool:
             if valid is None
             else valid.bool().to(device)
         )
+        # Strict separation between context_valid (causal history validity) and sample_valid
+        # (supervision / BPTT / Anchor sampling eligibility). sample_valid is ALWAYS a subset of valid.
+        self.context_valid = self.valid
+        self.sample_valid = (
+            self.valid.clone()
+            if sample_valid is None
+            else (self.valid & sample_valid.bool().to(device))
+        )
         self.timestamp = None if timestamp is None else timestamp.double().to(device)
         self.episode_id = None if episode_id is None else episode_id.long().to(device)
         self.context_refresh_anchor = (
@@ -162,9 +171,13 @@ class ExperiencePool:
         bad_link = (~self.link_ok).long()
         self.bad_csum = torch.cat([bad_link.new_zeros((B, 1)), bad_link.cumsum(dim=1)], dim=1)  # (B, T+1)
 
-        # Also precompute prefix-sum of invalid frames for O(1) validity window checks.
+        # Prefix-sums of context-invalid and sample-invalid frames for O(1) window checks.
         bad_valid = (~self.valid).long()
         self.invalid_csum = torch.cat([bad_valid.new_zeros((B, 1)), bad_valid.cumsum(dim=1)], dim=1)  # (B, T+1)
+        bad_sample = (~self.sample_valid).long()
+        self.sample_invalid_csum = torch.cat(
+            [bad_sample.new_zeros((B, 1)), bad_sample.cumsum(dim=1)], dim=1
+        )  # (B, T+1)
 
         self._wm_index_cache: dict[tuple[int, int, bool], tuple[torch.Tensor, torch.Tensor]] = {}
         self._bptt_index_cache: dict[tuple[int, bool], tuple[torch.Tensor, torch.Tensor]] = {}
@@ -237,8 +250,8 @@ class ExperiencePool:
         age_ok = (t_cand[None, :] - self.starts[:, t_cand]) >= age
         ok = fwd_ok & bwd_ok & age_ok
         if respect_valid:
-            # All frames [t0 .. t0 + H] (inclusive, H+1 frames) must be valid
-            val_ok = (self.invalid_csum[:, t_cand + H + 1] - self.invalid_csum[:, t_cand]) == 0
+            # All frames [t0 .. t0 + H] (inclusive, H+1 frames) must be eligible for supervision (sample_valid)
+            val_ok = (self.sample_invalid_csum[:, t_cand + H + 1] - self.sample_invalid_csum[:, t_cand]) == 0
             ok = ok & val_ok
 
         bb, idx_t = torch.nonzero(ok, as_tuple=True)
@@ -276,7 +289,7 @@ class ExperiencePool:
         not_ended = ~(self.terminated[:, t_cand] | self.truncated[:, t_cand])
         ok = bwd_ok & age_ok & not_ended
         if respect_valid:
-            ok = ok & self.valid[:, t_cand]
+            ok = ok & self.sample_valid[:, t_cand]
 
         bb, idx_t = torch.nonzero(ok, as_tuple=True)
         tt = t_cand[idx_t]
@@ -471,7 +484,7 @@ def extract_wm_windows(
     fseq_raw, fseq_mask = pool.gather_causal_window(pool.enc97, b, t0 + H, L_f + H)
 
     c_seq = pool.conf[b[:, None], t_s].amin(dim=1)
-    v_seq = pool.valid[b[:, None], t_s].all(dim=1)
+    v_seq = pool.sample_valid[b[:, None], t_s].all(dim=1)
     prov_id = torch.full((B,), pool.provenance_id, dtype=torch.long, device=pool.device)
 
     out: dict[str, torch.Tensor] = {
@@ -755,6 +768,7 @@ def build_pool_from_npz_sessions(
     step_convention: str | None = None,
     device: str = "cuda:0",
     t_slices: list[slice | None] | None = None,
+    sample_valid_ranges: list[tuple[int, int] | None] | None = None,
     verify_contract: bool = True,
 ) -> ExperiencePool:
     """Load and concatenate one or more real-robot ``.npz`` replay sessions with strict session isolation.
@@ -772,6 +786,9 @@ def build_pool_from_npz_sessions(
     slices = t_slices if t_slices is not None else [None] * len(npz_paths)
     if len(slices) != len(npz_paths):
         raise ValueError("t_slices length must match npz_paths length")
+    sv_ranges = sample_valid_ranges if sample_valid_ranges is not None else [None] * len(npz_paths)
+    if len(sv_ranges) != len(npz_paths):
+        raise ValueError("sample_valid_ranges length must match npz_paths length")
 
     parts: dict[str, list[np.ndarray]] = {
         "state_57": [],
@@ -785,6 +802,7 @@ def build_pool_from_npz_sessions(
         "truncated": [],
         "conf": [],
         "valid": [],
+        "sample_valid": [],
     }
     has_ts = True
     has_anc = True
@@ -795,7 +813,7 @@ def build_pool_from_npz_sessions(
 
     offset = 0
     ep_counter = 1
-    for p, sl in zip(npz_paths, slices, strict=True):
+    for p, sl, svr in zip(npz_paths, slices, sv_ranges, strict=True):
         p = Path(p)
         meta_path = p.with_suffix(".meta.json")
         meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
@@ -838,9 +856,15 @@ def build_pool_from_npz_sessions(
         parts["conf"].append(
             a["conf"][:, s].astype(np.float32).copy() if "conf" in a.files else np.ones((1, T_sl), dtype=np.float32)
         )
-        parts["valid"].append(
-            a["valid"][:, s].astype(bool).copy() if "valid" in a.files else np.ones((1, T_sl), dtype=bool)
-        )
+        v_arr = a["valid"][:, s].astype(bool).copy() if "valid" in a.files else np.ones((1, T_sl), dtype=bool)
+        parts["valid"].append(v_arr)
+        if svr is not None:
+            sv_lo, sv_hi = int(svr[0]), int(svr[1])
+            orig_idx = np.arange(start_idx, start_idx + T_sl, dtype=np.int64)[None, :]
+            sv_mask = (orig_idx >= sv_lo) & (orig_idx <= sv_hi)
+            parts["sample_valid"].append(v_arr & sv_mask)
+        else:
+            parts["sample_valid"].append(v_arr.copy())
 
         # Unique episode_id per session (+ preserve internal episode_id splits if any)
         if "episode_id" in a.files:
@@ -879,6 +903,7 @@ def build_pool_from_npz_sessions(
         truncated=torch.from_numpy(np.concatenate(parts["truncated"], axis=1)),
         conf=torch.from_numpy(np.concatenate(parts["conf"], axis=1)),
         valid=torch.from_numpy(np.concatenate(parts["valid"], axis=1)),
+        sample_valid=torch.from_numpy(np.concatenate(parts["sample_valid"], axis=1)),
         timestamp=torch.from_numpy(np.concatenate(ts_parts, axis=1)) if has_ts else None,
         episode_id=torch.from_numpy(np.concatenate(ep_parts, axis=1)),
         context_refresh_anchor=torch.from_numpy(np.concatenate(anc_parts, axis=1)) if has_anc else None,

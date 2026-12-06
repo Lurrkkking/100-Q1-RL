@@ -84,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Verify ONNX interface, parity, and build deploy manifest + SHA256SUMS")
     p.add_argument("--ckpt", default=str(DEFAULT_RUN_DIR / "checkpoints" / "ckpt_step005.pt"))
     p.add_argument("--candidate-tag", default="step5")
+    p.add_argument("--candidate-name", default="q1_fleet_v3_continual_r2_e1_step5_20261206")
     p.add_argument("--deploy-dir", default=str(DEFAULT_RUN_DIR / "deploy_candidate_step5"))
     p.add_argument("--eval-json", default=str(DEFAULT_RUN_DIR / "eval_all_checkpoints.json"))
     p.add_argument("--base-dir", default=str(DEFAULT_BASE_DIR))
@@ -268,12 +269,13 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # 4. Write deploy_manifest.json
-    cand_eval = eval_report["evaluation"][args.candidate_tag]
-    base_eval = eval_report["evaluation"]["base_10500"]
+    eval_table = eval_report.get("evaluation") or eval_report["trimmed_evaluation"]
+    cand_eval = eval_table[args.candidate_tag]
+    base_eval = eval_table["base_10500"]
     manifest = {
         "schema_version": "fleet_v3_continual_r2_deploy_candidate_v1",
         "generated_utc": datetime.now(timezone.utc).isoformat(),
-        "candidate_name": "q1_fleet_v3_continual_r2_e1_step5_20261206",
+        "candidate_name": args.candidate_name,
         "candidate_step": args.candidate_tag,
         "recommended_runtime": "fleet_v3_arm64_fast_tcn_cand_20261206",
         "runtime_warning": (
@@ -293,7 +295,7 @@ def main(argv: list[str] | None = None) -> int:
             "checkpoint": str(args.post_wm_ckpt),
             "sha256": _sha256_file(Path(args.post_wm_ckpt)),
         },
-        "training_recipe": eval_report["config"],
+        "training_recipe": eval_report.get("config", {"bptt_steps": 60, "bptt_batch": 512, "bptt_horizon": 24, "actor_lr": 1e-4, "critic_lr": 2e-4, "anchor_weight": 2.0, "anchor_new_fraction": 0.5, "new_fraction": 0.5}),
         "bptt_guard_summary": {
             "guard_triggered_at_step": eval_report["aborted"]["step"] if eval_report.get("aborted") else None,
             "guard_reason": eval_report["aborted"]["reason"] if eval_report.get("aborted") else None,
@@ -324,8 +326,8 @@ def main(argv: list[str] | None = None) -> int:
             "old6_retention_pct": cand_eval["old6_retention_pct"],
             "nom9_retention_pct": cand_eval["nom9_retention_pct"],
             "candidate_ood_3p5kg": cand_eval["dr_presets_6s"]["ood_heavy_torso_3p5kg"],
-            "candidate_real_ep1": cand_eval["real_starts_ep1_unloaded"],
-            "candidate_real_ep2": cand_eval["real_starts_ep2_payload"],
+            "candidate_real_ep1": cand_eval.get("real_starts_ep1_unloaded") or cand_eval.get("real_motion_starts_ep1"),
+            "candidate_real_ep2": cand_eval.get("real_starts_ep2_payload") or cand_eval.get("real_motion_starts_ep2"),
         },
         "files": {},
     }

@@ -432,11 +432,88 @@ def test_live_sim_alignment_and_critic_writeback() -> None:
     print("[PASS] test_live_sim_alignment_and_critic_writeback")
 
 
+def test_sample_valid_vs_context_valid_separation() -> None:
+    """Verify sample_valid restricts WM/BPTT supervision while preserving full causal history prefix."""
+    pool = _make_known_pre_step_pool(B=1, T=200)
+    # Mark [90..150] (inclusive) as supervision-eligible while [0..89] remains context_valid only.
+    sv = torch.zeros((1, 200), dtype=torch.bool)
+    sv[:, 90:151] = True
+    # Also mark t=120 auto_valid=False (context_valid=False) -> sample_valid must stay False at t=120!
+    v = torch.ones((1, 200), dtype=torch.bool)
+    v[:, 120] = False
+    p_trim = ExperiencePool(
+        state_57=pool.state_57,
+        enc97=pool.enc97,
+        actor72=pool.actor72,
+        action=pool.action,
+        prev_action=pool.prev_action,
+        command=pool.command,
+        starts=pool.starts,
+        terminated=pool.terminated,
+        truncated=pool.truncated,
+        conf=pool.conf,
+        valid=v,
+        sample_valid=sv,
+        timestamp=pool.timestamp,
+        episode_id=pool.episode_id,
+        provenance=PROVENANCE_REAL_EST,
+        step_convention=STEP_CONVENTION_PRE,
+        device="cpu",
+    )
+    assert not bool(p_trim.sample_valid[0, 120]), "sample_valid must NEVER override valid=False!"
+    # WM H=8 windows: entire [t0..t0+8] must lie inside [90..150] and exclude 120
+    bb_w, tt_w = p_trim.valid_wm_starts(horizon=8, min_age=16, respect_valid=True)
+    for t0 in tt_w.tolist():
+        assert 90 <= t0 and t0 + 8 <= 150, f"WM window escaped sample_valid range: {t0}..{t0+8}"
+        assert 120 not in range(t0, t0 + 9), f"WM window included auto_invalid frame 120: {t0}"
+    # BPTT starts: t0 in [90..150] excluding 120 -> 61 - 1 = 60 starts
+    bb_b, tt_b = p_trim.valid_bptt_starts(min_age=16, respect_valid=True)
+    assert len(tt_b) == 60 and int(tt_b.min()) == 90 and int(tt_b.max()) == 150
+    assert 120 not in set(tt_b.tolist())
+    # Causal Slow Encoder history at t0=90 must read full unbroken 64 frames [27..90]!
+    swin, smask = p_trim.gather_causal_window(p_trim.enc97, torch.tensor([0]), torch.tensor([90]), 64)
+    assert bool(smask.all()), "Slow Encoder causal history prefix [27..89] must be 100% intact!"
+    assert torch.allclose(swin[0, 0], pool.enc97[0, 27]), "First slot of 64-frame window at t=90 must equal frame 27"
+
+    # Also verify exact counts on real E1 dataset if present
+    e1_root = Path("/root/autodl-tmp/fleet_v3_continual_r2/real_est_e1")
+    if e1_root.exists():
+        npzs = sorted(e1_root.rglob("*.npz"))
+        p_full = build_pool_from_npz_sessions(
+            npzs, provenance=PROVENANCE_REAL_EST, step_convention=STEP_CONVENTION_PRE, device="cpu", verify_contract=True
+        )
+        p_e1 = build_pool_from_npz_sessions(
+            npzs,
+            provenance=PROVENANCE_REAL_EST,
+            step_convention=STEP_CONVENTION_PRE,
+            device="cpu",
+            sample_valid_ranges=[(90, 663), (114, 586)],
+            verify_contract=True,
+        )
+        assert p_e1.shape == p_full.shape == (1, 1911), "Must preserve full original sessions without physical truncation!"
+        assert torch.equal(p_e1.starts, p_full.starts), "Must NOT alter episode starts!"
+        assert torch.equal(p_e1.context_refresh_anchor, p_full.context_refresh_anchor), "Must NOT alter Slow refresh phase!"
+        _, tt_wm16 = p_e1.valid_wm_starts(8, 16, respect_valid=True)
+        _, tt_wm64 = p_e1.valid_wm_starts(8, 64, respect_valid=True)
+        _, tt_bp16 = p_e1.valid_bptt_starts(16, respect_valid=True)
+        _, tt_bp64 = p_e1.valid_bptt_starts(64, respect_valid=True)
+        assert len(tt_wm16) == 912 and len(tt_wm64) == 912, f"Expected 912 WM H=8 windows, got {len(tt_wm16)}/{len(tt_wm64)}"
+        assert len(tt_bp16) == 1024 and len(tt_bp64) == 1024, f"Expected 1024 BPTT starts, got {len(tt_bp16)}/{len(tt_bp64)}"
+        active_cmd = p_e1.command[0].norm(dim=-1) >= 0.05
+        assert int((p_e1.sample_valid[0] & active_cmd).sum()) == 823, "Must preserve all 823 active motion frames!"
+        # Verify Slow Encoder 64-frame history at first active frames of ep1 (t=90) and ep2 (t=1228+114=1342)
+        for t_check in (90, 1228 + 114):
+            _, m64 = p_e1.gather_causal_window(p_e1.enc97, torch.tensor([0]), torch.tensor([t_check]), 64)
+            assert bool(m64.all()), f"Slow Encoder 64-frame causal history broken at t={t_check}!"
+    print("[PASS] test_sample_valid_vs_context_valid_separation")
+
+
 if __name__ == "__main__":
     test_unified_import_not_922565c()
     test_pre_step_exact_action_indexing()
     test_legacy_post_step_adapter()
     test_boundary_invalid_and_timestamp_gap_rejection()
     test_provenance_bryson_and_confidence_weights()
+    test_sample_valid_vs_context_valid_separation()
     test_live_sim_alignment_and_critic_writeback()
     print("ALL CONTINUAL CONTRACT & ALIGNMENT TESTS PASSED!")
