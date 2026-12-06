@@ -198,7 +198,7 @@ def _contact_and_slip_audit(npz_path: Path, valid_mask: np.ndarray) -> dict[str,
 
     # Contact probability key detection
     c_key = None
-    for cand in ("e1_contact_prob", "e3_contact_prob", "contact_prob", "foot_contact_prob", "foot_contact"):
+    for cand in ("est_contact_prob", "e1_contact_prob", "e3_contact_prob", "contact_prob", "foot_contact_prob", "foot_contact"):
         if cand in a.files:
             c_key = cand
             break
@@ -213,13 +213,28 @@ def _contact_and_slip_audit(npz_path: Path, valid_mask: np.ndarray) -> dict[str,
         res["double_flight_frac"] = round(float((~c_bin[:, 0] & ~c_bin[:, 1]).mean()), 4)
         res["contact_prob_mean_lr"] = [round(float(cp[:, 0].mean()), 4), round(float(cp[:, 1].mean()), 4)]
 
-    # Slip / Mahalanobis gate detection
-    for sk in ("e1_slip_gated", "slip_gated", "slip_mask", "e1_nis_gated", "nis_gated", "e1_gate_rejected", "gate_rejected"):
+    # Slip / Mahalanobis gate & reinit detection
+    for sk in ("est_slip", "e1_slip_gated", "slip_gated", "slip_mask", "est_reinit"):
         if sk in a.files:
-            sv = a[sk][0, valid_mask]
-            res[f"{sk}_frac"] = round(float(sv.astype(np.float32).mean()), 4)
-            res[f"{sk}_count"] = int(sv.astype(bool).sum())
-    for sk in ("e1_v_b_std", "e3_v_b_std", "v_b_std"):
+            sv = a[sk][0, valid_mask].astype(bool)
+            if sv.ndim == 2:
+                any_foot = sv.any(axis=-1)
+                both_foot = sv.all(axis=-1)
+                res[f"{sk}_any_foot_frac"] = round(float(any_foot.mean()), 4)
+                res[f"{sk}_both_foot_frac"] = round(float(both_foot.mean()), 4)
+                res[f"{sk}_lr_frac"] = [round(float(sv[:, 0].mean()), 4), round(float(sv[:, 1].mean()), 4)]
+                if "conf" in a.files:
+                    cf_v = a["conf"][0, valid_mask].astype(np.float32)
+                    if any_foot.any() and (~any_foot).any():
+                        res[f"{sk}_conf_mean_when_slip"] = round(float(cf_v[any_foot].mean()), 4)
+                        res[f"{sk}_conf_mean_when_noslip"] = round(float(cf_v[~any_foot].mean()), 4)
+            else:
+                res[f"{sk}_frac"] = round(float(sv.mean()), 4)
+                res[f"{sk}_count"] = int(sv.sum())
+                # Also check how many reinit ticks remain valid vs excluded
+                sv_all = a[sk][0].astype(bool)
+                res[f"{sk}_total_count"] = int(sv_all.sum())
+    for sk in ("est_v_b_std", "e1_v_b_std", "e3_v_b_std", "v_b_std"):
         if sk in a.files:
             sv = a[sk][0, valid_mask]
             res[f"{sk}_mean_xyz"] = [round(float(x), 4) for x in sv.mean(axis=0).tolist()]
