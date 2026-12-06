@@ -235,21 +235,36 @@ def get_q1_entity_cfg(
         ),
     )
 
-    # Exact cross-leg self-collision filter matching Isaac Gym PhysX:
-    #   ground:          contype=1 (bit0), conaffinity=1
-    #   left lower leg:  contype=2 (bit1), conaffinity=5 (bit0 | bit2)
-    #   right lower leg: contype=4 (bit2), conaffinity=3 (bit0 | bit1)
-    #   other links:     contype=0,        conaffinity=1 (bit0 only)
+    # Exact cross-leg + ipsilateral elbow-to-pelvis/thigh self-collision filter:
+    #   ground:                         contype=1   (bit0), conaffinity=1
+    #   left lower leg (knee/ankle):    contype=2   (bit1), conaffinity=5   (bit0 | bit2)
+    #   right lower leg (knee/ankle):   contype=4   (bit2), conaffinity=3   (bit0 | bit1)
+    #   left elbow/forearm:             contype=8   (bit3), conaffinity=97  (bit0 | bit5 | bit6)
+    #   right elbow/forearm:            contype=16  (bit4), conaffinity=161 (bit0 | bit5 | bit7)
+    #   pelvis:                         contype=32  (bit5), conaffinity=25  (bit0 | bit3 | bit4)
+    #   left thigh (hip_roll/hip_yaw):  contype=64  (bit6), conaffinity=9   (bit0 | bit3)
+    #   right thigh (hip_roll/hip_yaw): contype=128 (bit7), conaffinity=17  (bit0 | bit4)
+    #   other links:                    contype=0,          conaffinity=1   (bit0 only)
     cross_leg_collision = CollisionCfg(
         geom_names_expr=(".*_collision",),
         contype={
             r"^left_(knee|ankle_roll)_link_.*_collision$": 2,
             r"^right_(knee|ankle_roll)_link_.*_collision$": 4,
+            r"^left_elbow_link_.*_collision$": 8,
+            r"^right_elbow_link_.*_collision$": 16,
+            r"^pelvis_.*_collision$": 32,
+            r"^left_hip_(roll|yaw)_link_.*_collision$": 64,
+            r"^right_hip_(roll|yaw)_link_.*_collision$": 128,
             ".*_collision": 0,
         },
         conaffinity={
             r"^left_(knee|ankle_roll)_link_.*_collision$": 5,
             r"^right_(knee|ankle_roll)_link_.*_collision$": 3,
+            r"^left_elbow_link_.*_collision$": 97,
+            r"^right_elbow_link_.*_collision$": 161,
+            r"^pelvis_.*_collision$": 25,
+            r"^left_hip_(roll|yaw)_link_.*_collision$": 9,
+            r"^right_hip_(roll|yaw)_link_.*_collision$": 17,
             ".*_collision": 1,
         },
         condim={
