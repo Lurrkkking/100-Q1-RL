@@ -41,6 +41,7 @@ from q1_supermimic.continual.diagnostics import (
     select_nominal_probe_states,
 )
 from q1_supermimic.continual.pool import (
+    PROVENANCE_REAL_EST,
     PROVENANCE_REAL_MOCAP,
     PROVENANCE_SIM_GT,
     STEP_CONVENTION_PRE,
@@ -80,7 +81,7 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _discover_real_mocap_sessions(replay_root: Path) -> list[Path]:
+def _discover_real_sessions(replay_root: Path, *, expected_supervision: str) -> list[Path]:
     replay_root = Path(replay_root)
     if not replay_root.exists():
         raise FileNotFoundError(f"Real replay root does not exist: {replay_root}")
@@ -95,8 +96,10 @@ def _discover_real_mocap_sessions(replay_root: Path) -> list[Path]:
         meta = json.loads(meta_p.read_text(encoding="utf-8"))
         if str(meta.get("data_provenance", "")) != "REAL":
             raise PermissionError(f"Non-REAL data_provenance in {meta_p}: {meta.get('data_provenance')!r}")
-        if str(meta.get("state_supervision_type", "")) != PROVENANCE_REAL_MOCAP:
-            raise ValueError(f"Expected state_supervision_type=REAL_MOCAP in {meta_p}")
+        if str(meta.get("state_supervision_type", "")) != expected_supervision:
+            raise ValueError(
+                f"Expected state_supervision_type={expected_supervision!r} in {meta_p}, got {meta.get('state_supervision_type')!r}"
+            )
         if normalize_step_convention(meta.get("step_convention")) != STEP_CONVENTION_PRE:
             raise ValueError(f"Expected step_convention=PRE/PRE_STEP in {meta_p}, got {meta.get('step_convention')!r}")
     return npzs
@@ -120,7 +123,7 @@ def _eval_live_suite(bundle, target_spec: ShiftSpec, env_cache: dict[str, tuple]
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Fleet V3 Continual Learning R2 Runner (P1 & P2)")
-    p.add_argument("--mode", required=True, choices=["sim_positive_control", "real_mocap_v2"])
+    p.add_argument("--mode", required=True, choices=["sim_positive_control", "real_mocap_v2", "real_est_e1"])
     p.add_argument("--base-ckpt", default=DEFAULT_BASE_CKPT)
     p.add_argument("--hist-sim-train", default=DEFAULT_SIM_TRAIN)
     p.add_argument("--hist-sim-val", default=DEFAULT_SIM_VAL)
@@ -128,6 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--new-sim-val", default=DEFAULT_TGT_VAL)
     p.add_argument("--target-shift", default="shift_heavy_6kg_com")
     p.add_argument("--real-replay-root", default=None)
+    p.add_argument("--real-holdout-frac", type=float, default=0.0, help="Optional tail holdout fraction (e.g. 0.2) per real session for WM generalization audit")
     p.add_argument("--out-dir", required=True)
     p.add_argument("--wm-steps", type=int, default=300)
     p.add_argument("--wm-batch", type=int, default=256)
@@ -142,6 +146,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--anchor-new-fraction", type=float, default=None)
     p.add_argument("--new-fraction", type=float, default=0.5)
     p.add_argument("--real-mocap-root-pos-nom", type=float, default=0.05)
+    p.add_argument("--real-est-root-pos-nom", type=float, default=0.05)
+    p.add_argument("--wm-only", action="store_true", help="Stop right after WM update + P0-4 WM->BPTT admission gate (do NOT run BPTT)")
     p.add_argument("--save-actor-steps", default="0,15,30,45,60")
     p.add_argument("--export-onnx", action="store_true")
     p.add_argument("--seed", type=int, default=42)
@@ -235,11 +241,27 @@ def main(argv: list[str] | None = None) -> int:
         for rn in RETENTION_PRESETS:
             env_cache[rn] = build_shift_eval_env(env_cfg, ShiftSpec(rn, rn), device=device, envs_per_regime=4, eval_steps=300)
     else:
-        assert args.real_replay_root is not None, "--real-replay-root required for real_mocap_v2 mode"
-        npzs = _discover_real_mocap_sessions(Path(args.real_replay_root))
-        new_pool = build_pool_from_npz_sessions(
-            npzs, provenance=PROVENANCE_REAL_MOCAP, step_convention=STEP_CONVENTION_PRE, device=device, verify_contract=True
-        )
+        assert args.real_replay_root is not None, f"--real-replay-root required for {args.mode} mode"
+        exp_prov = PROVENANCE_REAL_MOCAP if args.mode == "real_mocap_v2" else PROVENANCE_REAL_EST
+        npzs = _discover_real_sessions(Path(args.real_replay_root), expected_supervision=exp_prov)
+        if args.real_holdout_frac > 0.0:
+            import numpy as _np
+            tr_slices, ho_slices = [], []
+            for p_npz in npzs:
+                T_s = int(_np.load(p_npz)["starts"].shape[1])
+                cut = int(round((1.0 - float(args.real_holdout_frac)) * T_s))
+                tr_slices.append(slice(0, cut))
+                ho_slices.append(slice(cut, T_s))
+            new_pool = build_pool_from_npz_sessions(
+                npzs, provenance=exp_prov, step_convention=STEP_CONVENTION_PRE, device=device, t_slices=tr_slices, verify_contract=True
+            )
+            real_holdout_pool = build_pool_from_npz_sessions(
+                npzs, provenance=exp_prov, step_convention=STEP_CONVENTION_PRE, device=device, t_slices=ho_slices, verify_contract=True
+            )
+        else:
+            new_pool = build_pool_from_npz_sessions(
+                npzs, provenance=exp_prov, step_convention=STEP_CONVENTION_PRE, device=device, verify_contract=True
+            )
         # Default dual-pool SIM + REAL action anchor for real R2!
         anchor_new_frac = 0.5 if args.anchor_new_fraction is None else float(args.anchor_new_fraction)
 
@@ -281,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
         new_fraction=args.new_fraction,
         sim_gt_root_pos_nominal_error=0.01,
         real_mocap_root_pos_nominal_error=args.real_mocap_root_pos_nom,
-        real_est_root_pos_nominal_error=0.05,
+        real_est_root_pos_nominal_error=args.real_est_root_pos_nom,
         use_confidence_weight=True,
         use_validity_mask=True,
         min_age=16,
@@ -358,6 +380,40 @@ def main(argv: list[str] | None = None) -> int:
             for e_t in env_cache.values():
                 e_t[0].close()
         return 2
+
+    if args.wm_only:
+        print("[wm-only] WM update & P0-4 admission gate completed; stopping BEFORE BPTT as requested.", flush=True)
+        base_real_holdout_wm = (
+            eval_wm_horizons(ref_bundle, rep, real_holdout_pool, max_windows=512, seed=705)
+            if real_holdout_pool is not None
+            else None
+        )
+        tmp_env.close()
+        if env_cache is not None:
+            for e_t in env_cache.values():
+                e_t[0].close()
+        summary_wm_only: dict[str, Any] = {
+            "ok": True,
+            "wm_only": True,
+            "mode": args.mode,
+            "q1_supermimic_source": pkg_path,
+            "base_ckpt": str(base_ckpt),
+            "base_ckpt_sha256": base_sha,
+            "post_wm_ckpt": str(post_wm_ckpt),
+            "post_wm_ckpt_sha256": _sha256_file(post_wm_ckpt),
+            "wm_cfg": vars(wm_cfg),
+            "bptt_cfg_planned": vars(bptt_cfg),
+            "wm_info": wm_info,
+            "new_pool_contract": new_pool.verify_pre_step_contract(strict=False),
+            "base_10500_new_val_wm": base_new_val_wm,
+            "base_10500_real_holdout_wm": base_real_holdout_wm,
+            "wm_admission_gate": gate_report,
+            "total_wall_s": round(time.perf_counter() - t_all, 2),
+        }
+        sum_p = out_dir / "wm_only_summary.json"
+        sum_p.write_text(json.dumps(summary_wm_only, indent=2) + "\n", encoding="utf-8")
+        print(f"[done] Saved WM-only summary to {sum_p} ({summary_wm_only['total_wall_s']}s)", flush=True)
+        return 0
 
     # 6. Stage 2: Anchored Actor BPTT (with intermediate Actor checkpoints + Critic write-back!)
     save_steps = tuple(sorted({int(x.strip()) for x in args.save_actor_steps.split(",") if x.strip()}))
