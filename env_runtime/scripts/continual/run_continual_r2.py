@@ -46,6 +46,7 @@ from q1_supermimic.continual.pool import (
     STEP_CONVENTION_PRE,
     build_pool_from_dict,
     build_pool_from_npz_sessions,
+    normalize_step_convention,
 )
 from q1_supermimic.continual.trainer import (
     ContinualBPTTCfg,
@@ -96,8 +97,8 @@ def _discover_real_mocap_sessions(replay_root: Path) -> list[Path]:
             raise PermissionError(f"Non-REAL data_provenance in {meta_p}: {meta.get('data_provenance')!r}")
         if str(meta.get("state_supervision_type", "")) != PROVENANCE_REAL_MOCAP:
             raise ValueError(f"Expected state_supervision_type=REAL_MOCAP in {meta_p}")
-        if str(meta.get("step_convention", "")) != STEP_CONVENTION_PRE:
-            raise ValueError(f"Expected step_convention=PRE_STEP in {meta_p}, got {meta.get('step_convention')!r}")
+        if normalize_step_convention(meta.get("step_convention")) != STEP_CONVENTION_PRE:
+            raise ValueError(f"Expected step_convention=PRE/PRE_STEP in {meta_p}, got {meta.get('step_convention')!r}")
     return npzs
 
 

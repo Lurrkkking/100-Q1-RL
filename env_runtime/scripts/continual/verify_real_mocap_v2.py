@@ -29,6 +29,7 @@ from q1_supermimic.continual.pool import (
     PROVENANCE_REAL_MOCAP,
     STEP_CONVENTION_PRE,
     build_pool_from_npz_sessions,
+    normalize_step_convention,
 )
 from q1_supermimic.env.q1_velocity_env import (
     Q1VelocityEnv,
@@ -107,12 +108,22 @@ def main() -> int:
             s_rep["step_convention"] = meta.get("step_convention")
             s_rep["data_provenance"] = meta.get("data_provenance")
             s_rep["state_supervision_type"] = meta.get("state_supervision_type")
-            if meta.get("step_convention") != STEP_CONVENTION_PRE:
-                s_rep["issues"].append(f"step_convention={meta.get('step_convention')!r} != 'PRE_STEP'")
+            try:
+                norm_conv = normalize_step_convention(meta.get("step_convention"))
+            except ValueError as exc:
+                norm_conv = None
+                s_rep["issues"].append(str(exc))
+            if norm_conv != STEP_CONVENTION_PRE:
+                s_rep["issues"].append(f"step_convention={meta.get('step_convention')!r} != 'PRE'/'PRE_STEP'")
             if meta.get("data_provenance") != "REAL":
                 s_rep["issues"].append(f"data_provenance={meta.get('data_provenance')!r} != 'REAL'")
             if meta.get("state_supervision_type") != PROVENANCE_REAL_MOCAP:
                 s_rep["issues"].append(f"state_supervision_type={meta.get('state_supervision_type')!r} != 'REAL_MOCAP'")
+            s_rep["pelvis_height_fk_audit"] = meta.get("pelvis_height_fk_audit")
+            s_rep["lumo_sync_summary"] = {
+                k: meta.get("lumo_sync_report", {}).get(k)
+                for k in ("pass_gate", "estimated_delay_ms", "delay_confidence_r", "gyro_rms_after_rad_s", "gravity_rms_after", "within_session_delay_drift_ms")
+            }
 
         # Check finite arrays
         arrs = np.load(npz)

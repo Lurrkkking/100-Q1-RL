@@ -30,6 +30,27 @@ STEP_CONVENTION_PRE = "PRE_STEP"
 STEP_CONVENTION_POST = "POST_STEP"
 VALID_STEP_CONVENTIONS = (STEP_CONVENTION_PRE, STEP_CONVENTION_POST)
 
+_STEP_CONVENTION_ALIASES: dict[str, str] = {
+    "PRE": STEP_CONVENTION_PRE,
+    "PRE_STEP": STEP_CONVENTION_PRE,
+    "PRE-STEP": STEP_CONVENTION_PRE,
+    "POST": STEP_CONVENTION_POST,
+    "POST_STEP": STEP_CONVENTION_POST,
+    "POST-STEP": STEP_CONVENTION_POST,
+}
+
+
+def normalize_step_convention(val: str | None) -> str | None:
+    """Normalize explicit step convention aliases ('PRE'/'PRE_STEP', 'POST'/'POST_STEP')."""
+    if val is None:
+        return None
+    key = str(val).strip().upper()
+    if key not in _STEP_CONVENTION_ALIASES:
+        raise ValueError(
+            f"Unsupported step_convention={val!r}; expected one of {tuple(_STEP_CONVENTION_ALIASES)}"
+        )
+    return _STEP_CONVENTION_ALIASES[key]
+
 PROVENANCE_SIM_GT = "SIM_GT"
 PROVENANCE_REAL_MOCAP = "REAL_MOCAP"
 PROVENANCE_REAL_EST = "REAL_EST"
@@ -647,14 +668,12 @@ def build_pool_from_dict(
     verify_contract: bool = True,
 ) -> ExperiencePool:
     """Load an ``ExperiencePool`` from a ``.pt`` replay dict with explicit ``step_convention`` handling."""
-    conv = step_convention if step_convention is not None else d.get("step_convention")
+    conv = normalize_step_convention(step_convention if step_convention is not None else d.get("step_convention"))
     if conv is None:
         raise ValueError(
             "Replay dictionary lacks 'step_convention' metadata and no explicit step_convention was passed. "
             "Pass step_convention='PRE_STEP' or step_convention='POST_STEP' explicitly."
         )
-    if conv not in VALID_STEP_CONVENTIONS:
-        raise ValueError(f"Unsupported step_convention={conv!r}; expected {VALID_STEP_CONVENTIONS}")
 
     work_d = adapt_post_step_dict(d) if conv == STEP_CONVENTION_POST else d
 
@@ -780,14 +799,15 @@ def build_pool_from_npz_sessions(
         p = Path(p)
         meta_path = p.with_suffix(".meta.json")
         meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
-        sess_conv = meta.get("step_convention", step_convention)
+        raw_conv = meta.get("step_convention", step_convention)
+        sess_conv = normalize_step_convention(raw_conv)
         if sess_conv is None:
             raise ValueError(
                 f"Session {p} lacks 'step_convention' in {meta_path} and no explicit step_convention passed."
             )
         if sess_conv != STEP_CONVENTION_PRE:
             raise ValueError(
-                f"Real-robot NPZ session {p} has step_convention={sess_conv!r}; expected {STEP_CONVENTION_PRE!r}."
+                f"Real-robot NPZ session {p} has step_convention={raw_conv!r}; expected {STEP_CONVENTION_PRE!r}."
             )
         session_meta_list.append({"npz": str(p), "step_convention": sess_conv})
 
