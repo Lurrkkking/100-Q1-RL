@@ -14,6 +14,7 @@ env_runtime/python/
 env_runtime/tmp/
 env_runtime/xdg-data/
 env_runtime/runs/
+env_runtime/datasets/q1_amp/candidates/
 
 # OS / Editor
 .DS_Store

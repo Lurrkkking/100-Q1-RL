@@ -14,12 +14,12 @@ from q1_supermimic.amp.amp_features import (
 from q1_supermimic.assets.q1_asset import Q1_CANONICAL_JOINT_NAMES, Q1_DEFAULT_JOINT_ANGLES
 
 # Curated clean Q1 nominal locomotion reference clips (50 Hz, aligned to Q1_DEFAULT_JOINT_ANGLES)
-# Walk-only + stand reference set (all running clips excluded per V2.1 natural-gait refinement):
-#   - standv2_final_amp_q1.pt: natural standing (0 m/s)
-#   - walk_ref_motion_final_amp_q1.pt: natural human-like walking (~0.37 m/s)
+# Pure walk-only reference set (standv2 & legacy walk_ref_motion deprecated; standing handled by w_stand_feet_planted + gate_min_vx=0.15):
+#   - BG_Normal_Walking_00316_3p5s_11s_amp_q1.pt: MotionDecode steady fast walking (~0.78 m/s, 0% flight)
+#   - BG_Brisk_walking_00132_3s_9p5s_amp_q1.pt: MotionDecode brisk walking (~0.86 m/s, 0% flight)
 DEFAULT_Q1_AMP_PATHS: tuple[str, ...] = (
-    "/root/autodl-tmp/supermimic_ws/env_runtime/datasets/q1_amp/standv2_final_amp_q1.pt",
-    "/root/autodl-tmp/supermimic_ws/env_runtime/datasets/q1_amp/walk_ref_motion_final_amp_q1.pt",
+    "/root/autodl-tmp/supermimic_ws/env_runtime/datasets/q1_amp/BG_Normal_Walking_00316_3p5s_11s_amp_q1.pt",
+    "/root/autodl-tmp/supermimic_ws/env_runtime/datasets/q1_amp/BG_Brisk_walking_00132_3s_9p5s_amp_q1.pt",
 )
 
 

@@ -37,9 +37,10 @@ class AMPConfig:
     reward_scale: float = 5.0     # strong style prior (~35-45% of total reward in covered zone)
     reward_clip: float = 1.0      # sigmoid(2 * logit) in (0, 1) -> max AMP rate = reward_scale
     normalize_clip: float = 5.0
-    # Smoothly gate AMP reward to command regime covered by stand+walk+run reference clips
+    # Smoothly gate AMP reward to forward-walking command regime covered by walk-only reference clips
+    # (gate_min_vx=0.15 gates off standing cmd=0 cleanly, matching is_moving threshold ~0.12 m/s)
     command_gating: bool = True
-    gate_min_vx: float = -0.05
+    gate_min_vx: float = 0.15
     gate_max_abs_vy: float = 0.20
     gate_max_abs_wz: float = 0.50
 
