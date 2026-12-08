@@ -572,8 +572,8 @@ def main() -> None:
             )
             _save()
 
-    for env, _ in env_cache.values():
-        env.close()
+    for item in env_cache.values():
+        item[0].close()
     tmp_env.close()
     print(f"\n[Section 5] COMPLETE -> {report_path}", flush=True)
 

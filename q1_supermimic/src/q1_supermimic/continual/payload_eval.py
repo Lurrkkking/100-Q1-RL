@@ -367,7 +367,8 @@ def run_payload_episode(
         for _ in range(4):
             tau = KP_CANON * (q_tgt - data.qpos[qpos_idx]) - KD_CANON * data.qvel[dof_idx]
             tau = np.clip(tau, -EFFORT_LIM_CANON, EFFORT_LIM_CANON)
-            data.ctrl[:] = tau
+            data.qfrc_applied[:] = 0.0
+            data.qfrc_applied[dof_idx] = tau
             mujoco.mj_step(model, data)
             tau_accum += tau
             if payload_geom_id >= 0 and data.ncon > 0:

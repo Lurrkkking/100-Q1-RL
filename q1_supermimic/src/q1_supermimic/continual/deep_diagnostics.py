@@ -789,7 +789,8 @@ def eval_rear_payload_1step_jacobian_vs_mujoco(
             tau_acc = np.zeros(22, dtype=np.float64)
             for _ in range(4):
                 tau = np.clip(KP_CANON * (q_tgt - data.qpos[qpos_idx]) - KD_CANON * data.qvel[dof_idx], -EFFORT_LIM_CANON, EFFORT_LIM_CANON)
-                data.ctrl[:] = tau
+                data.qfrc_applied[:] = 0.0
+                data.qfrc_applied[dof_idx] = tau
                 mujoco.mj_step(model, data)
                 tau_acc += tau
             last_action = act.astype(np.float32)
@@ -837,7 +838,8 @@ def eval_rear_payload_1step_jacobian_vs_mujoco(
             qt = Q_DEF_CANON + act_scale * act_vec
             for _ in range(4):
                 tau = np.clip(KP_CANON * (qt - data.qpos[qpos_idx]) - KD_CANON * data.qvel[dof_idx], -EFFORT_LIM_CANON, EFFORT_LIM_CANON)
-                data.ctrl[:] = tau
+                data.qfrc_applied[:] = 0.0
+                data.qfrc_applied[dof_idx] = tau
                 mujoco.mj_step(model, data)
             R = _quat_to_rotmat(data.qpos[3:7])
             vb = R.T @ data.qvel[0:3]

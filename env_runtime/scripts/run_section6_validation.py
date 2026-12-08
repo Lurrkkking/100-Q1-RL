@@ -226,8 +226,8 @@ def _full_baseline_eval(
         for preset in OLD_DR_PRESETS
     }
     old6 = _eval_old6(bundle, env_cache, device)
-    for env, _ in env_cache.values():
-        env.close()
+    for item in env_cache.values():
+        item[0].close()
 
     gait_sym = evaluate_gait_and_symmetry(bundle, device=device, envs_per_regime=4, eval_steps=300)
     payload = eval_payload_suite(
@@ -407,8 +407,8 @@ def _run_continual_arm(
         save_actor_callback=_cb,
     )
 
-    for env, _ in env_cache.values():
-        env.close()
+    for item in env_cache.values():
+        item[0].close()
     tmp_env.close()
 
     return {
