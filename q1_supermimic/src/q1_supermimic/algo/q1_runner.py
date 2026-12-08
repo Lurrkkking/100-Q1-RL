@@ -45,6 +45,39 @@ from q1_supermimic.env.q1_velocity_env import (
     make_q1_gencoord_representation,
 )
 from q1_supermimic.env.task_wm_env import TaskWorldModelEnv
+from q1_supermimic.state_estimation.rts_smoother import (
+    RTS_CONFIGS,
+    build_state57_from_rts_torch,
+    run_e1_rts_200hz_torch,
+)
+
+
+@dataclass
+class SimRTSCfg:
+    """Offline 200 Hz E1 + RTS_adapt_s15 paired WM supervision config (independent switch).
+
+    Strictly OFFLINE WM supervision only — NEVER enters online Actor/Encoder control or deployment.
+    Sensor noise defaults are grounded in verified real Q1 200 Hz logs (not arbitrarily inflated).
+    """
+
+    enabled: bool = False
+    mix_ratio: float = 0.50               # 50% SIM_GT + 50% SIM_RTS complete legal WM windows
+    warmup_iters: int = 0                 # 0 = direct 50:50 from iter 1; >0 = GT warmup before ramp
+    ramp_iters: int = 0                   # linear ramp from 0 -> mix_ratio after warmup_iters
+    rts_method: str = "RTS_adapt_s15"
+    warmup_collect_steps: int = 48        # initial 50 Hz steps before first RTS pass (>= H + pad_right + 16)
+    chunk_steps: int = 64                 # 50 Hz steps committed per periodic GPU RTS refresh
+    pad_left_steps: int = 16              # 0.32 s forward EKF warmup context
+    pad_right_steps: int = 16             # 0.32 s backward RTS lookahead
+    micro_batch_envs: int = 1024          # keeps peak scratch VRAM <= ~3.2 GB in float64
+    dtype: str = "float64"                # "float64" matches canonical CPU RTS to 1.4e-15
+    # Verified real-log 200 Hz sensor noise floor (injected ONLY into 200 Hz E1/RTS input stream)
+    q_noise_std: float = 5e-4             # rad
+    dq_noise_std: float = 8e-3            # rad/s
+    gyro_noise_std: float = 8e-3          # rad/s
+    acc_noise_std: float = 0.03           # m/s^2
+    acc_bias_std: float = 0.015           # per-episode constant accel bias [m/s^2] (<= init_ba_sigma=0.02)
+    gyro_bias_std: float = 0.002          # per-episode constant gyro bias [rad/s] (<= init_bg_sigma=0.01)
 
 
 @dataclass
@@ -88,6 +121,7 @@ class Q1TrainCfg:
     )
     policy: Q1PolicyLearnerCfg = field(default_factory=Q1PolicyLearnerCfg)
     amp: AMPConfig = field(default_factory=AMPConfig)
+    sim_rts: SimRTSCfg = field(default_factory=SimRTSCfg)
     replay_ratio: float = 24.0
     max_iterations: int = 3000
     warmup_collect_steps: int = 16
@@ -253,6 +287,7 @@ class Q1SuperMimicRunner:
             action_dim=self.env.num_actions,
             sim_ctx_dim=self.context_provider.output_dim,
             include_gait_phase=(cfg.use_phase_clock_obs or cfg.env.reward.use_gait_phase_reward),
+            enable_rts_supervision=cfg.sim_rts.enabled,
             device=self.device,
         )
 
@@ -356,6 +391,41 @@ class Q1SuperMimicRunner:
         )
         self._reset_enc_mask_row[:, -1] = True
 
+        # Optional 200 Hz GPU ring buffer for offline SIM_RTS reconstruction (strictly offline WM only)
+        self._rts_total_steps: int = 0
+        self._rts_since_refresh: int = 0
+        self._rts_last_stats: dict[str, float] = {}
+        if cfg.sim_rts.enabled:
+            if cfg.sim_rts.rts_method not in RTS_CONFIGS:
+                raise ValueError(f"Unknown sim_rts.rts_method={cfg.sim_rts.rts_method!r}")
+            W = int(cfg.sim_rts.pad_left_steps + cfg.sim_rts.chunk_steps + cfg.sim_rts.pad_right_steps)
+            if W > cfg.buffer_size:
+                raise ValueError(f"sim_rts window ({W}) exceeds replay buffer_size ({cfg.buffer_size})")
+            self._rts_buf_len = W
+            N = self.env.num_envs
+            A = self.env.num_actions
+            dec_m1 = int(cfg.env.decimation) - 1
+            self._rts_pre_q = torch.zeros((N, W, A), dtype=torch.float32, device=self.device)
+            self._rts_pre_dq = torch.zeros((N, W, A), dtype=torch.float32, device=self.device)
+            self._rts_pre_w = torch.zeros((N, W, 3), dtype=torch.float32, device=self.device)
+            self._rts_pre_a = torch.zeros((N, W, 3), dtype=torch.float32, device=self.device)
+            self._rts_pre_quat = torch.zeros((N, W, 4), dtype=torch.float32, device=self.device)
+            self._rts_sub_q = torch.zeros((N, W, dec_m1, A), dtype=torch.float32, device=self.device)
+            self._rts_sub_dq = torch.zeros((N, W, dec_m1, A), dtype=torch.float32, device=self.device)
+            self._rts_sub_w = torch.zeros((N, W, dec_m1, 3), dtype=torch.float32, device=self.device)
+            self._rts_sub_a = torch.zeros((N, W, dec_m1, 3), dtype=torch.float32, device=self.device)
+            self._rts_sub_quat = torch.zeros((N, W, dec_m1, 4), dtype=torch.float32, device=self.device)
+            self._rts_end_q = torch.zeros((N, W, A), dtype=torch.float32, device=self.device)
+            self._rts_end_dq = torch.zeros((N, W, A), dtype=torch.float32, device=self.device)
+            self._rts_end_w = torch.zeros((N, W, 3), dtype=torch.float32, device=self.device)
+            self._rts_end_a = torch.zeros((N, W, 3), dtype=torch.float32, device=self.device)
+            self._rts_end_quat = torch.zeros((N, W, 4), dtype=torch.float32, device=self.device)
+            self._rts_ended = torch.zeros((N, W), dtype=torch.bool, device=self.device)
+            self._rts_ep_id = torch.zeros((N, W), dtype=torch.int32, device=self.device)
+            self._rts_replay_slot = torch.zeros((W,), dtype=torch.long, device=self.device)
+            self._rts_acc_bias = torch.randn((N, 3), dtype=torch.float32, device=self.device) * float(cfg.sim_rts.acc_bias_std)
+            self._rts_gyro_bias = torch.randn((N, 3), dtype=torch.float32, device=self.device) * float(cfg.sim_rts.gyro_bias_std)
+
         if cfg.resume_from is not None:
             ckpt_p = Path(cfg.resume_from)
             rep_p = ckpt_p.parent / ckpt_p.name.replace("checkpoint_", "replay_")
@@ -420,6 +490,225 @@ class Q1SuperMimicRunner:
             return self.cfg.expl_noise_end
         frac = min(1.0, self.iteration / float(self.cfg.expl_noise_decay_iters))
         return self.cfg.expl_noise_start + frac * (self.cfg.expl_noise_end - self.cfg.expl_noise_start)
+
+    def _current_sim_rts_fraction(self) -> float:
+        sr = self.cfg.sim_rts
+        if not sr.enabled or sr.mix_ratio <= 0.0:
+            return 0.0
+        if sr.warmup_iters <= 0:
+            return float(sr.mix_ratio)
+        if self.iteration < sr.warmup_iters:
+            return 0.0
+        if sr.ramp_iters <= 0:
+            return float(sr.mix_ratio)
+        frac = min(1.0, (self.iteration - sr.warmup_iters) / float(sr.ramp_iters))
+        return float(sr.mix_ratio) * frac
+
+    @torch.no_grad()
+    def _record_200hz_step(
+        self,
+        *,
+        pre_q: torch.Tensor,
+        pre_dq: torch.Tensor,
+        pre_w: torch.Tensor,
+        pre_a: torch.Tensor,
+        pre_quat: torch.Tensor,
+        sub_200: dict[str, torch.Tensor],
+        dones: torch.Tensor,
+        ep_id: torch.Tensor,
+        replay_slot: int,
+    ) -> None:
+        """Record one 50 Hz step (pre + 4 substeps at 200 Hz) with verified real sensor noise floor."""
+        sr = self.cfg.sim_rts
+        slot = self._rts_total_steps % self._rts_buf_len
+
+        def _noisy(x: torch.Tensor, std: float, bias: torch.Tensor | None = None) -> torch.Tensor:
+            out = x
+            if bias is not None:
+                out = out + (bias.unsqueeze(1) if x.ndim == 3 else bias)
+            if std > 0.0:
+                out = out + torch.randn_like(out) * std
+            return out
+
+        self._rts_pre_q[:, slot] = _noisy(pre_q, sr.q_noise_std)
+        self._rts_pre_dq[:, slot] = _noisy(pre_dq, sr.dq_noise_std)
+        self._rts_pre_w[:, slot] = _noisy(pre_w, sr.gyro_noise_std, self._rts_gyro_bias)
+        self._rts_pre_a[:, slot] = _noisy(pre_a, sr.acc_noise_std, self._rts_acc_bias)
+        self._rts_pre_quat[:, slot] = pre_quat
+
+        self._rts_sub_q[:, slot] = _noisy(sub_200["q"][:, :-1], sr.q_noise_std)
+        self._rts_sub_dq[:, slot] = _noisy(sub_200["dq"][:, :-1], sr.dq_noise_std)
+        self._rts_sub_w[:, slot] = _noisy(sub_200["w_b"][:, :-1], sr.gyro_noise_std, self._rts_gyro_bias)
+        self._rts_sub_a[:, slot] = _noisy(sub_200["a_b"][:, :-1], sr.acc_noise_std, self._rts_acc_bias)
+        self._rts_sub_quat[:, slot] = sub_200["quat"][:, :-1]
+
+        self._rts_end_q[:, slot] = _noisy(sub_200["q"][:, -1], sr.q_noise_std)
+        self._rts_end_dq[:, slot] = _noisy(sub_200["dq"][:, -1], sr.dq_noise_std)
+        self._rts_end_w[:, slot] = _noisy(sub_200["w_b"][:, -1], sr.gyro_noise_std, self._rts_gyro_bias)
+        self._rts_end_a[:, slot] = _noisy(sub_200["a_b"][:, -1], sr.acc_noise_std, self._rts_acc_bias)
+        self._rts_end_quat[:, slot] = sub_200["quat"][:, -1]
+
+        self._rts_ended[:, slot] = dones.bool()
+        self._rts_ep_id[:, slot] = ep_id
+        self._rts_replay_slot[slot] = int(replay_slot)
+
+        # Resample per-episode constant IMU bias for envs that reset at end of this step
+        if dones.any():
+            m = dones.bool().unsqueeze(-1)
+            if sr.acc_bias_std > 0.0:
+                new_ab = torch.randn_like(self._rts_acc_bias) * float(sr.acc_bias_std)
+                self._rts_acc_bias = torch.where(m, new_ab, self._rts_acc_bias)
+            if sr.gyro_bias_std > 0.0:
+                new_gb = torch.randn_like(self._rts_gyro_bias) * float(sr.gyro_bias_std)
+                self._rts_gyro_bias = torch.where(m, new_gb, self._rts_gyro_bias)
+
+        self._rts_total_steps += 1
+        self._rts_since_refresh += 1
+
+    @torch.no_grad()
+    def _refresh_sim_rts_chunk(self, *, is_warmup: bool = False) -> dict[str, float]:
+        """Run offline batched 200 Hz RTS_adapt_s15 on the rolling GPU chunk and write into ReplayBuffer."""
+        sr = self.cfg.sim_rts
+        if not sr.enabled or self._rts_total_steps < self.cfg.wm.horizon + 2:
+            return {}
+        t0 = time.perf_counter()
+        W = self._rts_buf_len
+        L = min(self._rts_total_steps, W)
+        g_start = self._rts_total_steps - L
+        ring_idx = (torch.arange(L, device=self.device, dtype=torch.long) + g_start) % W
+
+        pad_r = min(int(sr.pad_right_steps), max(0, L - self.cfg.wm.horizon - 2))
+        if is_warmup:
+            c_lo = 0
+            c_hi = max(1, L - pad_r)
+        else:
+            c_hi = max(1, L - pad_r)
+            c_lo = max(0, min(int(sr.pad_left_steps), c_hi - int(sr.chunk_steps)))
+        K = c_hi - c_lo
+        if K <= 0:
+            return {}
+
+        dec = int(self.cfg.env.decimation)
+        physics_dt = float(self.cfg.env.physics_dt)
+        rts_cfg = RTS_CONFIGS[sr.rts_method]
+        rts_dtype = torch.float64 if sr.dtype == "float64" else torch.float32
+
+        N = self.env.num_envs
+        mb = max(1, int(sr.micro_batch_envs))
+        state_rts_commit = torch.empty((N, K, 57), dtype=torch.float32, device=self.device)
+        valid_rts_commit = torch.empty((N, K), dtype=torch.bool, device=self.device)
+        vb_rts_commit = torch.empty((N, K, 3), dtype=torch.float32, device=self.device)
+
+        T200 = L * dec + 1
+        t_200_1d = torch.arange(T200, device=self.device, dtype=rts_dtype) * physics_dt
+        sample_idx_50 = torch.arange(L, device=self.device, dtype=torch.long) * dec
+
+        for e0 in range(0, N, mb):
+            e1 = min(N, e0 + mb)
+            B = e1 - e0
+            sl = slice(e0, e1)
+
+            pre_q = self._rts_pre_q[sl][:, ring_idx]      # (B, L, 22)
+            pre_dq = self._rts_pre_dq[sl][:, ring_idx]    # (B, L, 22)
+            pre_w = self._rts_pre_w[sl][:, ring_idx]      # (B, L, 3)
+            pre_a = self._rts_pre_a[sl][:, ring_idx]      # (B, L, 3)
+            pre_quat = self._rts_pre_quat[sl][:, ring_idx]  # (B, L, 4)
+
+            sub_q = self._rts_sub_q[sl][:, ring_idx]      # (B, L, 3, 22)
+            sub_dq = self._rts_sub_dq[sl][:, ring_idx]
+            sub_w = self._rts_sub_w[sl][:, ring_idx]
+            sub_a = self._rts_sub_a[sl][:, ring_idx]
+            sub_quat = self._rts_sub_quat[sl][:, ring_idx]
+
+            end_q = self._rts_end_q[sl, ring_idx[-1]]     # (B, 22)
+            end_dq = self._rts_end_dq[sl, ring_idx[-1]]
+            end_w = self._rts_end_w[sl, ring_idx[-1]]
+            end_a = self._rts_end_a[sl, ring_idx[-1]]
+            end_quat = self._rts_end_quat[sl, ring_idx[-1]]
+
+            ended = self._rts_ended[sl][:, ring_idx]      # (B, L)
+            ep_id = self._rts_ep_id[sl][:, ring_idx]      # (B, L)
+
+            # Assemble exact 200 Hz stream (B, 4*L+1, ...)
+            def _pack_200(pre_x: torch.Tensor, sub_x: torch.Tensor, end_x: torch.Tensor) -> torch.Tensor:
+                blk = torch.cat([pre_x.unsqueeze(2), sub_x], dim=2).reshape(B, L * dec, pre_x.shape[-1])
+                return torch.cat([blk, end_x.unsqueeze(1)], dim=1)
+
+            q_200 = _pack_200(pre_q, sub_q, end_q)
+            dq_200 = _pack_200(pre_dq, sub_dq, end_dq)
+            w_200 = _pack_200(pre_w, sub_w, end_w)
+            a_200 = _pack_200(pre_a, sub_a, end_a)
+            quat_200 = _pack_200(pre_quat, sub_quat, end_quat)
+
+            reset_50 = torch.zeros((B, L), dtype=torch.bool, device=self.device)
+            reset_50[:, 0] = True
+            if L > 1:
+                reset_50[:, 1:] = ended[:, :-1] | (ep_id[:, 1:] != ep_id[:, :-1])
+            reset_200 = torch.zeros((B, T200), dtype=torch.bool, device=self.device)
+            reset_200[:, 0] = True
+            if L > 1:
+                reset_200[:, sample_idx_50[1:]] = reset_50[:, 1:]
+
+            t_200 = t_200_1d.unsqueeze(0).expand(B, T200)
+            rts_out = run_e1_rts_200hz_torch(
+                t_200=t_200,
+                q_200=q_200,
+                dq_200=dq_200,
+                w_b_200=w_200,
+                a_b_200=a_200,
+                quat_200=quat_200,
+                reset_200=reset_200,
+                cfg=rts_cfg,
+                device=self.device,
+                dtype=rts_dtype,
+            )
+            built = build_state57_from_rts_torch(
+                rts_out=rts_out,
+                q_50=pre_q,
+                dq_50=pre_dq,
+                w_b_50=pre_w,
+                quat_50=pre_quat,
+                reset_50=reset_50,
+                sample_idx_50=sample_idx_50,
+                dt_50=self.env.step_dt,
+                reintegrate_pos=True,
+                device=self.device,
+            )
+            state_rts_commit[sl] = built["state_57"][:, c_lo:c_hi]
+            # Keep reinit frames excluded from valid_50; also exclude reset frames (k==0 of segment)
+            v50 = built["valid_50"][:, c_lo:c_hi]
+            valid_rts_commit[sl] = v50
+            vb_rts_commit[sl] = built["v_b_50"][:, c_lo:c_hi]
+
+        commit_ring_idx = ring_idx[c_lo:c_hi]
+        commit_slots = self._rts_replay_slot[commit_ring_idx]
+        commit_ep_id = self._rts_ep_id[:, commit_ring_idx]
+        n_written = self.replay_buffer.write_rts_states(
+            commit_slots,
+            state_rts_commit,
+            valid_rts_commit,
+            expected_episode_id=commit_ep_id,
+        )
+
+        # Detached diagnostic: compare SIM_RTS vs paired SIM_GT body linear velocity on committed valid frames
+        gt_states = self.replay_buffer._storage["state"][:, commit_slots]
+        gt_rep = self.representation.represent(gt_states)
+        gt_vb = gt_rep[..., 4:7]
+        v_mask = self.replay_buffer._storage["rts_valid"][:, commit_slots]
+        if v_mask.any():
+            dv = (vb_rts_commit - gt_vb)[v_mask]
+            vb_rmse = float(torch.sqrt((dv ** 2).mean()).item())
+        else:
+            vb_rmse = 0.0
+        dt_s = time.perf_counter() - t0
+        self._rts_since_refresh = 0
+        stats = {
+            "SIM_RTS/refresh_s": dt_s,
+            "SIM_RTS/valid_frac": float(n_written) / float(max(N * K, 1)),
+            "SIM_RTS/vb_rmse_vs_gt": vb_rmse,
+        }
+        self._rts_last_stats = stats
+        return stats
 
     @staticmethod
     def _sync_scalar_dict(d: dict[str, torch.Tensor | float]) -> dict[str, float]:
@@ -601,7 +890,19 @@ class Q1SuperMimicRunner:
                 obs, add_exploration=add_exploration
             )
 
-            next_obs, rewards, terminated, truncated, extras = self.env.step(actions)
+            capture_200 = bool(self.cfg.sim_rts.enabled)
+            if capture_200:
+                d_pre = self.env.robot.data
+                pre_q = d_pre.joint_pos.clone()
+                pre_dq = d_pre.joint_vel.clone()
+                pre_w = d_pre.root_link_ang_vel_b.clone()
+                pre_a = self.env.get_imu_accel()
+                pre_quat = d_pre.root_link_quat_w.clone()
+                pre_replay_slot = int(self.replay_buffer._step)
+
+            next_obs, rewards, terminated, truncated, extras = self.env.step(
+                actions, capture_200hz=capture_200
+            )
             dones = terminated | truncated
 
             # Store clean pre-step transition under the Fleet-ready Replay Data Contract
@@ -627,6 +928,19 @@ class Q1SuperMimicRunner:
             if "gait_phase" in self.replay_buffer._storage.keys():
                 fields["gait_phase"] = obs["gait_phase"]
             self.replay_buffer.insert(TensorDict(fields, batch_size=[self.env.num_envs]))
+
+            if capture_200:
+                self._record_200hz_step(
+                    pre_q=pre_q,
+                    pre_dq=pre_dq,
+                    pre_w=pre_w,
+                    pre_a=pre_a,
+                    pre_quat=pre_quat,
+                    sub_200=extras["sub_200hz"],
+                    dones=dones,
+                    ep_id=obs["episode_id"],
+                    replay_slot=pre_replay_slot,
+                )
 
             self._advance_histories(next_obs, dones)
 
@@ -680,6 +994,7 @@ class Q1SuperMimicRunner:
         fast_len = self.fast_encoder.history_length if self.fast_encoder is not None else 16
 
         # 1. Joint World Model + Slow/Fast Context Encoder (+ Latent Dynamics in V3) supervised update
+        sim_rts_frac = self._current_sim_rts_fraction()
         wm_batches = [
             self.replay_buffer.sample_wm_batch(
                 rollout_steps=self.cfg.wm.horizon,
@@ -695,6 +1010,7 @@ class Q1SuperMimicRunner:
                 align_slow_anchor=self._align_slow_anchor,
                 include_fast_sequence=use_fast,
                 fast_history_len=fast_len,
+                sim_rts_fraction=sim_rts_frac,
             )
             for _ in range(self.cfg.wm.num_batches)
         ]
@@ -804,8 +1120,20 @@ class Q1SuperMimicRunner:
 
         # Warmup collection so ReplayBuffer has >= wm.horizon + 1 valid contiguous trajectories
         min_warmup = max(self.cfg.warmup_collect_steps, self.cfg.wm.horizon + self.cfg.history_length + 1)
+        if self.cfg.sim_rts.enabled:
+            min_warmup = max(min_warmup, int(self.cfg.sim_rts.warmup_collect_steps))
         while self.replay_buffer.num_transitions < min_warmup:
             self.collect_step(add_exploration=True, sync_logs=False)
+
+        if self.cfg.sim_rts.enabled:
+            rts_init = self._refresh_sim_rts_chunk(is_warmup=True)
+            print(
+                f"[SIM_RTS warmup] method={self.cfg.sim_rts.rts_method} mix={self._current_sim_rts_fraction():.2f} "
+                f"refresh={rts_init.get('SIM_RTS/refresh_s', 0.0):.2f}s "
+                f"valid={rts_init.get('SIM_RTS/valid_frac', 0.0)*100:.1f}% "
+                f"vb_rmse_vs_gt={rts_init.get('SIM_RTS/vb_rmse_vs_gt', 0.0):.4f} m/s",
+                flush=True,
+            )
 
         # Short WM (+ Encoder) warm-start before first BPTT policy update
         if self.iteration == 0 and self.cfg.wm_pretrain_iters > 0:
@@ -836,6 +1164,9 @@ class Q1SuperMimicRunner:
             self.iteration = it
             step_stats = self.collect_step(add_exploration=True, sync_logs=False)
             win_steps += self.env.num_envs
+
+            if self.cfg.sim_rts.enabled and self._rts_since_refresh >= int(self.cfg.sim_rts.chunk_steps):
+                self._refresh_sim_rts_chunk(is_warmup=False)
 
             n_upd = should_train(it - start_iter)
             for _ in range(n_upd):
@@ -888,6 +1219,7 @@ class Q1SuperMimicRunner:
                     "ep_len_mean": round(mean_ep_len, 1),
                     "ep_fall_rate": round(fall_rate, 3),
                     **{k: round(v, 5) for k, v in last_logs.items()},
+                    **{k: round(v, 5) for k, v in self._rts_last_stats.items()},
                 }
                 with self.metrics_path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(rec) + "\n")
@@ -895,6 +1227,17 @@ class Q1SuperMimicRunner:
                 amp_str = (
                     f" | AMP_r={rec.get('Policy/amp_reward_rate', 0.0):.2f} D={rec.get('AMP/loss', 0.0):.3f}"
                     if self.cfg.amp.enabled
+                    else ""
+                )
+                rts_str = (
+                    f" | RTS(frac={rec.get('WM/rts_frac', 0.0):.2f} L_gt={rec.get('WM_GT/loss', 0.0):.3f} "
+                    f"L_rts={rec.get('WM_RTS/loss', 0.0):.3f} vb_err={rec.get('SIM_RTS/vb_rmse_vs_gt', 0.0):.3f})"
+                    if self.cfg.sim_rts.enabled
+                    else ""
+                )
+                mir_str = (
+                    f" mir={rec.get('Policy/mirror_loss', 0.0):.4f}"
+                    if self.cfg.policy.enable_mirror_loss
                     else ""
                 )
                 enc_str = ""
@@ -914,9 +1257,9 @@ class Q1SuperMimicRunner:
                     f"[it {it:4d}/{self.cfg.max_iterations}] "
                     f"steps={self.total_env_steps/1e6:.2f}M ({rec['transitions_per_s']:.0f}/s) | "
                     f"WM={rec.get('Loss/state', 0.0):.3f} (qj={rec.get('WM_RMSE/joint_pos', 0.0):.3f}, "
-                    f"v={rec.get('WM_RMSE/lin_vel', 0.0):.3f}, h={rec.get('WM_RMSE/height', 0.0):.3f}) | "
+                    f"v={rec.get('WM_RMSE/lin_vel', 0.0):.3f}, h={rec.get('WM_RMSE/height', 0.0):.3f}){rts_str} | "
                     f"Img_r={rec.get('Policy/task_reward_rate', 0.0):.2f} Env_r={rec.get('env_reward_rate', 0.0):.2f} "
-                    f"Cri={rec.get('Policy/value_function', 0.0):.4f}{amp_str}{enc_str} | "
+                    f"Cri={rec.get('Policy/value_function', 0.0):.4f}{mir_str}{amp_str}{enc_str} | "
                     f"epLen={mean_ep_len:.0f} fall={fall_rate:.2f} vRMSE={rec.get('env_lin_rmse', 0.0):.3f}",
                     flush=True,
                 )

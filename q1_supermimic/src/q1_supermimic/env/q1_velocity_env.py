@@ -368,13 +368,15 @@ class Q1VelocityEnv:
         }
 
     def step(
-        self, raw_actions: torch.Tensor
+        self, raw_actions: torch.Tensor, *, capture_200hz: bool = False
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor, dict]:
         """Step physics by ``decimation`` substeps (200 Hz -> 50 Hz) and auto-reset done envs.
 
         Returns ``(next_obs, reward, terminated, truncated, extras)``.
         ``extras["post_step_full_state"]`` holds the true post-step state BEFORE auto-reset
         (for exact 1-step transition / AMP / WM verification).
+        When ``capture_200hz=True``, ``extras["sub_200hz"]`` holds GPU tensors of shape
+        ``(num_envs, decimation, ...)`` for offline SIM_RTS reconstruction (never used online).
         """
         actions = torch.clamp(raw_actions.to(device=self.device, dtype=torch.float32), -self.cfg.action_bound, self.cfg.action_bound)
         prev_action = self.last_action.clone()
@@ -383,7 +385,14 @@ class Q1VelocityEnv:
         q_target = self.default_joint_pos.unsqueeze(0) + self.cfg.action_scale * actions
         max_tau = torch.zeros_like(actions)
         tau_sum = torch.zeros_like(actions)
-        for _ in range(self.cfg.decimation):
+        if capture_200hz:
+            dec = int(self.cfg.decimation)
+            sub_q = torch.empty((self.num_envs, dec, self.num_actions), dtype=torch.float32, device=self.device)
+            sub_dq = torch.empty((self.num_envs, dec, self.num_actions), dtype=torch.float32, device=self.device)
+            sub_w_b = torch.empty((self.num_envs, dec, 3), dtype=torch.float32, device=self.device)
+            sub_a_b = torch.empty((self.num_envs, dec, 3), dtype=torch.float32, device=self.device)
+            sub_quat = torch.empty((self.num_envs, dec, 4), dtype=torch.float32, device=self.device)
+        for s_idx in range(self.cfg.decimation):
             self.robot.set_joint_position_target(q_target)
             self.scene.write_data_to_sim()
             self.sim.step()
@@ -391,6 +400,13 @@ class Q1VelocityEnv:
             cur_tau = self.robot.data.actuator_force
             tau_sum = tau_sum + cur_tau
             max_tau = torch.maximum(max_tau, cur_tau.abs())
+            if capture_200hz:
+                d_sub = self.robot.data
+                sub_q[:, s_idx] = d_sub.joint_pos
+                sub_dq[:, s_idx] = d_sub.joint_vel
+                sub_w_b[:, s_idx] = d_sub.root_link_ang_vel_b
+                sub_a_b[:, s_idx] = self.get_imu_accel()
+                sub_quat[:, s_idx] = d_sub.root_link_quat_w
 
         # Actual actuator-applied torque aggregated from 200 Hz substeps to 50 Hz via mean
         self.last_applied_torque = tau_sum / float(self.cfg.decimation)
@@ -446,6 +462,14 @@ class Q1VelocityEnv:
             "max_substep_torque": max_tau,
             "pre_step_command": pre_step_cmd,
         }
+        if capture_200hz:
+            extras["sub_200hz"] = {
+                "q": sub_q,
+                "dq": sub_dq,
+                "w_b": sub_w_b,
+                "a_b": sub_a_b,
+                "quat": sub_quat,
+            }
         return next_obs, reward, terminated, truncated, extras
 
     def close(self) -> None:

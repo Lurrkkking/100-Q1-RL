@@ -42,6 +42,7 @@ from q1_supermimic.algo.history_encoder import (
     compute_anchor_smoothing_weights,
 )
 from q1_supermimic.algo.q1_models import FastLatentDynamics
+from q1_supermimic.algo.symmetry import mirror_q1_actor_td, mirror_q1_dof, mirror_q1_enc_frame
 from q1_supermimic.env.task_wm_env import TaskWorldModelEnv
 
 
@@ -176,6 +177,9 @@ class Q1PolicyLearnerCfg:
     critic_epochs: int = 5
     critic_minibatches: int = 4
     use_cuda_graph: bool = True
+    # Independent Actor Mirror Symmetry Loss switch (updates Actor ONLY; Encoders strictly frozen)
+    enable_mirror_loss: bool = False
+    mirror_loss_weight: float = 0.5
 
 
 class Q1WorldModelLearner:
@@ -334,9 +338,14 @@ class Q1WorldModelLearner:
                     keys.extend(["enc_anchor_histories", "enc_anchor_valid_masks", "enc_anchor_present"])
                 if self.slow_fast_enabled and "fast_seq_history" in td.keys():
                     keys.extend(["fast_seq_history", "fast_seq_valid_mask"])
+                if "is_rts" in td.keys():
+                    keys.append("is_rts")
                 batch_td = td.select(*keys)
             else:
-                batch_td = td.select("state", "action", "sim_ctx")
+                keys = ["state", "action", "sim_ctx"]
+                if "is_rts" in td.keys():
+                    keys.append("is_rts")
+                batch_td = td.select(*keys)
             out = self._captured_update(batch_td) if use_graph else self._train_batch(batch_td)
             for k, v in out.items():
                 totals[k] = totals[k] + v if k in totals else v.clone()
@@ -451,7 +460,7 @@ class Q1WorldModelLearner:
         else:
             pred_rep, pred_aux = self._rollout(all_rep[:, 0], actions[:, :n_roll], all_aux[:, 0], ctx_slow)
 
-        loss_state, group_mse = self._compute_losses(
+        loss_state, group_mse, per_sample_loss = self._compute_losses(
             pred_rep, pred_aux, all_rep[:, 1 : 1 + n_roll], all_aux[:, 1 : 1 + n_roll]
         )
 
@@ -514,6 +523,20 @@ class Q1WorldModelLearner:
             "Loss/state": loss_state.detach(),
             "Loss/total": total_loss.detach(),
         }
+        if "is_rts" in td.keys():
+            # Strictly detached diagnostic telemetry (never fed to any network or loss weight)
+            rts_m = td["is_rts"].float()
+            gt_m = 1.0 - rts_m
+            n_rts = rts_m.sum().clamp(min=1.0)
+            n_gt = gt_m.sum().clamp(min=1.0)
+            out["WM/rts_frac"] = rts_m.mean().detach()
+            out["WM_GT/loss"] = ((per_sample_loss.detach() * gt_m).sum() / n_gt).detach()
+            out["WM_RTS/loss"] = ((per_sample_loss.detach() * rts_m).sum() / n_rts).detach()
+            _, _, pv_d, _, _, _ = decompose_rep_state(pred_rep.detach())
+            _, _, gv_d, _, _, _ = decompose_rep_state(all_rep[:, 1 : 1 + n_roll].detach())
+            v_sq_b = ((pv_d - gv_d) ** 2).mean(dim=(1, 2))
+            out["WM_GT/lin_vel_rmse"] = torch.sqrt(((v_sq_b * gt_m).sum() / n_gt) + 1e-12).detach()
+            out["WM_RTS/lin_vel_rmse"] = torch.sqrt(((v_sq_b * rts_m).sum() / n_rts) + 1e-12).detach()
         if self.history_encoder is not None and lam_inv > 0.0:
             out["Loss/consistency"] = loss_inv.detach()
             out["Loss/consistency_weighted"] = (lam_inv * loss_inv).detach()
@@ -619,7 +642,7 @@ class Q1WorldModelLearner:
         pred_aux: torch.Tensor,
         gt_rep: torch.Tensor,
         gt_aux: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         lb = self.representation.loss_blocks
         p_blocks = dict(lb(pred_rep, pred_aux))
         g_blocks = dict(lb(gt_rep, gt_aux))
@@ -636,7 +659,13 @@ class Q1WorldModelLearner:
         widths = torch.stack([group_mse.new_full((), sq.shape[-1]) for sq in sq_errs.values()])
         weights = torch.stack([group_mse.new_full((), self.loss_group_weights[k]) for k in sq_errs])
         loss_state = (group_mse * weights * widths).sum() / widths.sum()
-        return loss_state, group_mse
+        # Per-sample weighted state loss (B,) for detached GT/RTS telemetry
+        per_b_num = sum(
+            sq.mean(dim=tuple(range(1, sq.ndim))) * (self.loss_group_weights[k] * sq.shape[-1])
+            for k, sq in sq_errs.items()
+        )
+        per_sample_loss = per_b_num / widths.sum()
+        return loss_state, group_mse, per_sample_loss
 
     @staticmethod
     def _channel_rmse(pred_rep: torch.Tensor, gt_rep: torch.Tensor) -> torch.Tensor:
@@ -747,6 +776,8 @@ class Q1ActorCriticLearner:
                     and "enc_anchor_histories" in start.keys()
                 )
                 with torch.no_grad():
+                    use_mirror_ctx = bool(self.cfg.enable_mirror_loss and self.cfg.mirror_loss_weight > 0.0)
+                    z_slow_mir: torch.Tensor | None = None
                     if use_smoothing:
                         a_hist = start["enc_anchor_histories"]
                         a_mask = start["enc_anchor_valid_masks"]
@@ -763,6 +794,11 @@ class Q1ActorCriticLearner:
                             z_all = self._slow_enc_eval_fn(noisy_a, a_mask.reshape(B_s * K_s, L_s)).float().view(B_s, K_s, -1)
                         w = compute_anchor_smoothing_weights(a_pres, cfg_e.context_smoothing_beta)
                         z_slow = (w.unsqueeze(-1) * z_all).sum(dim=1).detach()
+                        if use_mirror_ctx:
+                            noisy_a_m = mirror_q1_enc_frame(noisy_a)
+                            with torch.autocast("cuda", torch.bfloat16, enabled=noisy_a_m.is_cuda):
+                                z_all_m = self._slow_enc_eval_fn(noisy_a_m, a_mask.reshape(B_s * K_s, L_s)).float().view(B_s, K_s, -1)
+                            z_slow_mir = (w.unsqueeze(-1) * z_all_m).sum(dim=1).detach()
                     else:
                         enc_hist = add_encoder_sensor_noise(
                             start["enc_history"],
@@ -773,8 +809,13 @@ class Q1ActorCriticLearner:
                         with torch.autocast("cuda", torch.bfloat16, enabled=enc_hist.is_cuda):
                             assert self._slow_enc_eval_fn is not None
                             z_slow = self._slow_enc_eval_fn(enc_hist, start["enc_valid_mask"]).float().detach()
+                        if use_mirror_ctx:
+                            enc_hist_m = mirror_q1_enc_frame(enc_hist)
+                            with torch.autocast("cuda", torch.bfloat16, enabled=enc_hist_m.is_cuda):
+                                z_slow_mir = self._slow_enc_eval_fn(enc_hist_m, start["enc_valid_mask"]).float().detach()
 
                     z_fast: torch.Tensor | None = None
+                    z_fast_mir: torch.Tensor | None = None
                     if self.fast_encoder is not None and "fast_enc_history" in start.keys():
                         cfg_f = self.fast_encoder.cfg
                         fast_hist = add_encoder_sensor_noise(
@@ -786,6 +827,10 @@ class Q1ActorCriticLearner:
                         with torch.autocast("cuda", torch.bfloat16, enabled=fast_hist.is_cuda):
                             assert self._fast_enc_eval_fn is not None
                             z_fast = self._fast_enc_eval_fn(fast_hist, start["fast_enc_valid_mask"]).float().detach()
+                        if use_mirror_ctx:
+                            fast_hist_m = mirror_q1_enc_frame(fast_hist)
+                            with torch.autocast("cuda", torch.bfloat16, enabled=fast_hist_m.is_cuda):
+                                z_fast_mir = self._fast_enc_eval_fn(fast_hist_m, start["fast_enc_valid_mask"]).float().detach()
 
                 drop_keys = {
                     "enc_history",
@@ -802,8 +847,12 @@ class Q1ActorCriticLearner:
                     graph_start["z_slow"] = z_slow
                     graph_start["z_fast"] = z_fast
                     graph_start["sim_ctx"] = torch.cat([z_slow, z_fast], dim=-1)
+                    if z_slow_mir is not None and z_fast_mir is not None:
+                        graph_start["mirror_context"] = torch.cat([z_slow_mir, z_fast_mir], dim=-1)
                 else:
                     graph_start["sim_ctx"] = z_slow
+                    if z_slow_mir is not None:
+                        graph_start["mirror_context"] = z_slow_mir
             else:
                 graph_start = start
 
@@ -833,9 +882,20 @@ class Q1ActorCriticLearner:
         survival = torch.ones_like(ret)
         rollout: list[TensorDict] = []
 
+        mirror_loss = torch.zeros((), device=obs.device)
+        use_mirror = bool(cfg.enable_mirror_loss and cfg.mirror_loss_weight > 0.0)
+        mir_ctx = start["mirror_context"] if (use_mirror and "mirror_context" in start.keys()) else None
+
         for t in range(cfg.horizon):
             with torch.autocast("cuda", torch.bfloat16, enabled=obs.is_cuda):
                 actions = self.actor(obs).float()
+            if t == 0 and use_mirror:
+                # Actor-only mirror symmetry auxiliary loss on t=0 real start observations &
+                # frozen-Encoder mirrored Slow/Fast contexts (NEVER updates WM/Encoders).
+                obs_mir = mirror_q1_actor_td(obs, mirror_context=mir_ctx)
+                with torch.autocast("cuda", torch.bfloat16, enabled=obs.is_cuda):
+                    a_mir = self.actor(obs_mir).float()
+                mirror_loss = ((a_mir - mirror_q1_dof(actions)) ** 2).mean()
             next_obs, reward, term_prob, task_r, amp_r = self.wm_env.step(actions)
             rollout.append(
                 TensorDict(
@@ -857,6 +917,8 @@ class Q1ActorCriticLearner:
         ret = ret + (cfg.gamma ** cfg.horizon) * last_val * alive
 
         loss = (-ret).mean()
+        if use_mirror:
+            loss = loss + float(cfg.mirror_loss_weight) * mirror_loss
         grad_norm = _optimize_step(
             self.actor_optimizers,
             loss,
@@ -899,6 +961,8 @@ class Q1ActorCriticLearner:
             "task_reward": task_sum.mean().detach(),
             "amp_reward": amp_sum.mean().detach(),
             "survival_end": survival.mean().detach(),
+            "mirror_loss": mirror_loss.detach(),
+            "mirror_loss_weighted": (float(cfg.mirror_loss_weight) * mirror_loss).detach() if use_mirror else mirror_loss.detach(),
             "grad_norm": grad_norm if grad_norm is not None else torch.zeros((), device=obs.device),
             "value_function": torch.stack(c_losses).mean(),
             "critic_val_mean": values.mean().detach(),

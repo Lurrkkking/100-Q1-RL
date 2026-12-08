@@ -30,6 +30,7 @@ def build_fleet_replay_schema(
     action_dim: int = 22,
     sim_ctx_dim: int = 1,
     include_gait_phase: bool = False,
+    enable_rts_supervision: bool = False,
 ) -> dict[str, FieldSpec]:
     """Canonical Fleet-ready ReplayBuffer schema (contiguous per-step storage)."""
     schema: dict[str, FieldSpec] = {
@@ -58,6 +59,13 @@ def build_fleet_replay_schema(
     }
     if include_gait_phase:
         schema["gait_phase"] = FieldSpec(0, torch.float32)
+    if enable_rts_supervision:
+        # Offline SIM_RTS 57D full-state supervision paired 1:1 with SIM_GT `state`.
+        # Strictly offline WM supervision ONLY — NEVER fed to online Actor or Encoders!
+        schema["state_rts"] = FieldSpec(full_state_dim, torch.float32)
+        schema["rts_valid"] = FieldSpec(0, torch.bool)
+        # Monotonic chunk ID preventing SIM_RTS windows from straddling episode-local pose seams
+        schema["rts_chunk_id"] = FieldSpec(0, torch.int32)
     return schema
 
 
@@ -75,14 +83,17 @@ class FleetReplayBuffer(ReplayBuffer):
         action_dim: int = 22,
         sim_ctx_dim: int = 1,
         include_gait_phase: bool = False,
+        enable_rts_supervision: bool = False,
         device: str = "cuda:0",
     ) -> None:
+        self.enable_rts_supervision = bool(enable_rts_supervision)
         schema = build_fleet_replay_schema(
             full_state_dim=full_state_dim,
             proprio_dim=proprio_dim,
             action_dim=action_dim,
             sim_ctx_dim=sim_ctx_dim,
             include_gait_phase=include_gait_phase,
+            enable_rts_supervision=self.enable_rts_supervision,
         )
         super().__init__(schema=schema, buffer_size=buffer_size, num_envs=num_envs, device=device)
         self.step_dt = float(step_dt)
@@ -95,8 +106,16 @@ class FleetReplayBuffer(ReplayBuffer):
         self._cached_link_ok: torch.Tensor | None = None
         self._cached_bad_csum: torch.Tensor | None = None
         self._cached_wm_valid: dict[int, tuple[torch.Tensor, torch.Tensor, bool]] = {}
+        self._cached_wm_rts_valid: dict[int, tuple[torch.Tensor, torch.Tensor, bool]] = {}
         self._cached_amp_valid: tuple[torch.Tensor, torch.Tensor, bool] | None = None
         self._cached_anchor_valid: tuple[torch.Tensor, torch.Tensor, bool] | None = None
+        self._false_rts_buf = (
+            torch.zeros(num_envs, dtype=torch.bool, device=device) if self.enable_rts_supervision else None
+        )
+        self._zero_chunk_buf = (
+            torch.zeros(num_envs, dtype=torch.int32, device=device) if self.enable_rts_supervision else None
+        )
+        self._rts_chunk_counter: int = 0
 
     def invalidate_cache(self) -> None:
         """Invalidate all cached continuity & eligibility masks (call after any buffer mutation)."""
@@ -105,12 +124,48 @@ class FleetReplayBuffer(ReplayBuffer):
         self._cached_link_ok = None
         self._cached_bad_csum = None
         self._cached_wm_valid.clear()
+        self._cached_wm_rts_valid.clear()
         self._cached_amp_valid = None
         self._cached_anchor_valid = None
 
     def insert(self, data: TensorDict) -> None:
+        if self.enable_rts_supervision and "state_rts" not in data.keys():
+            assert self._false_rts_buf is not None and self._zero_chunk_buf is not None
+            data = data.clone(False)
+            data["state_rts"] = data["state"]
+            data["rts_valid"] = self._false_rts_buf
+            data["rts_chunk_id"] = self._zero_chunk_buf
         super().insert(data)
         self.invalidate_cache()
+
+    def write_rts_states(
+        self,
+        slots_1d: torch.Tensor,
+        state_rts: torch.Tensor,
+        rts_valid: torch.Tensor,
+        expected_episode_id: torch.Tensor | None = None,
+    ) -> int:
+        """Write offline SIM_RTS states into exact circular buffer slots with a unique chunk ID."""
+        if not self.enable_rts_supervision:
+            raise RuntimeError("write_rts_states called while enable_rts_supervision=False")
+        slots = slots_1d.to(device=self.device, dtype=torch.long)
+        s_rts = state_rts.to(device=self.device, dtype=torch.float32)
+        v_rts = rts_valid.to(device=self.device, dtype=torch.bool)
+        if expected_episode_id is not None:
+            ep_exp = expected_episode_id.to(device=self.device, dtype=self._storage["episode_id"].dtype)
+            ep_cur = self._storage["episode_id"][:, slots]
+            v_rts = v_rts & (ep_cur == ep_exp)
+        self._rts_chunk_counter += 1
+        cid = int(self._rts_chunk_counter)
+        self._storage["state_rts"][:, slots] = s_rts
+        self._storage["rts_valid"][:, slots] = v_rts
+        self._storage["rts_chunk_id"][:, slots] = torch.where(
+            v_rts,
+            torch.full_like(self._storage["rts_chunk_id"][:, slots], cid),
+            torch.zeros_like(self._storage["rts_chunk_id"][:, slots]),
+        )
+        self._cached_wm_rts_valid.clear()
+        return int(v_rts.sum().item())
 
     def clear(self) -> None:
         if hasattr(super(), "clear"):
@@ -142,9 +197,57 @@ class FleetReplayBuffer(ReplayBuffer):
         self._cached_link_ok = link_ok
         self._cached_bad_csum = bad_csum
         self._cached_wm_valid.clear()
+        self._cached_wm_rts_valid.clear()
         self._cached_amp_valid = None
         self._cached_anchor_valid = None
         return base, link_ok, bad_csum
+
+    def _get_wm_rts_validity(self, rollout_steps: int) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Return cached ``(csum, total, has_any_valid)`` for complete legal SIM_RTS WM windows.
+
+        Requires BOTH contiguous episode transitions across ``[age .. age + H]`` AND
+        ``rts_valid == True`` on ALL ``H + 1`` frames of the window (zero frame-level GT/RTS mixing).
+        """
+        base, _, bad_csum = self._ensure_continuity_cache()
+        if not self.enable_rts_supervision:
+            E, T = self.num_envs, self.buffer_size
+            z = torch.zeros((E, T), dtype=torch.long, device=self.device)
+            return z, z[:, -1], False
+        if rollout_steps in self._cached_wm_rts_valid:
+            return self._cached_wm_rts_valid[rollout_steps]
+        E, T, n = self.num_envs, self.buffer_size, self.num_transitions
+        dev = self.device
+        ages = torch.arange(T, device=dev)
+        slots = (base + ages) % T
+        next_slots = (base + (ages + 1).clamp(max=T - 1)) % T
+        rts_ok = self._storage["rts_valid"][:, slots]  # (E, T) bool
+        rts_bad = (~rts_ok).long()
+        rts_bad_csum = torch.cat([rts_bad.new_zeros(E, 1), rts_bad.cumsum(1)], dim=1)  # (E, T+1)
+
+        # Prevent any SIM_RTS window from straddling two independently integrated RTS chunks!
+        cid_cur = self._storage["rts_chunk_id"][:, slots]
+        cid_nxt = self._storage["rts_chunk_id"][:, next_slots]
+        same_chunk = (cid_cur > 0) & (cid_cur == cid_nxt)
+        same_chunk[:, -1] = False
+        seam_bad = (~same_chunk).long()
+        seam_bad_csum = torch.cat([seam_bad.new_zeros(E, 1), seam_bad.cumsum(1)], dim=1)  # (E, T+1)
+
+        c = torch.cat([bad_csum, bad_csum.new_zeros(E, rollout_steps)], dim=1)
+        rc = torch.cat([rts_bad_csum, rts_bad_csum.new_zeros(E, rollout_steps + 1)], dim=1)
+        sc = torch.cat([seam_bad_csum, seam_bad_csum.new_zeros(E, rollout_steps)], dim=1)
+        win_len = rollout_steps + 1
+        valid_start = (
+            (c[:, rollout_steps : rollout_steps + T] == c[:, :T])
+            & (rc[:, win_len : win_len + T] == rc[:, :T])
+            & (sc[:, rollout_steps : rollout_steps + T] == sc[:, :T])
+            & (ages + rollout_steps < n)
+        )
+        csum = valid_start.cumsum(dim=1, dtype=torch.long)
+        total = csum[:, -1]
+        has_valid = bool((total > 0).any().item())
+        entry = (csum, total, has_valid)
+        self._cached_wm_rts_valid[rollout_steps] = entry
+        return entry
 
     def _get_wm_validity(self, rollout_steps: int) -> tuple[torch.Tensor, torch.Tensor, bool]:
         """Return cached ``(csum, total, has_any_valid)`` for multi-step WM sampling."""
@@ -495,6 +598,7 @@ class FleetReplayBuffer(ReplayBuffer):
         align_slow_anchor: bool = False,
         include_fast_sequence: bool = False,
         fast_history_len: int = 16,
+        sim_rts_fraction: float = 0.0,
     ) -> TensorDict:
         """Sample ``batch_size`` valid multi-step WM sequences of length ``rollout_steps + 1``.
 
@@ -529,18 +633,62 @@ class FleetReplayBuffer(ReplayBuffer):
         if not has_valid:
             raise RuntimeError(f"FleetReplayBuffer: no valid WM sequences (rollout_steps={rollout_steps}, n={n})")
 
-        env_idx = torch.multinomial((total > 0).float(), B, replacement=True)
-        u = (torch.rand(B, device=dev) * total[env_idx].float()).long()
-        start_age = torch.searchsorted(csum[env_idx], u[:, None], right=True).squeeze(-1)
+        use_rts_mix = self.enable_rts_supervision and sim_rts_fraction > 0.0
+        b_rts = 0
+        if use_rts_mix:
+            rts_csum, rts_total, has_rts = self._get_wm_rts_validity(rollout_steps)
+            if has_rts:
+                b_rts = min(B, max(0, int(round(B * float(sim_rts_fraction)))))
+        b_gt = B - b_rts
 
-        seq_slots = (base + start_age[:, None] + torch.arange(L_seq, device=dev)[None, :]) % T
+        ar_seq = torch.arange(L_seq, device=dev)[None, :]
+        if b_rts > 0:
+            if b_gt > 0:
+                env_gt = torch.multinomial((total > 0).float(), b_gt, replacement=True)
+                u_gt = (torch.rand(b_gt, device=dev) * total[env_gt].float()).long()
+                age_gt = torch.searchsorted(csum[env_gt], u_gt[:, None], right=True).squeeze(-1)
+                slots_gt = (base + age_gt[:, None] + ar_seq) % T
+                state_gt = self._storage["state"][env_gt[:, None], slots_gt]
+            else:
+                env_gt = torch.empty((0,), dtype=torch.long, device=dev)
+                age_gt = torch.empty((0,), dtype=torch.long, device=dev)
+                state_gt = torch.empty((0, L_seq, self._storage["state"].shape[-1]), dtype=torch.float32, device=dev)
+
+            env_rts = torch.multinomial((rts_total > 0).float(), b_rts, replacement=True)
+            u_rts = (torch.rand(b_rts, device=dev) * rts_total[env_rts].float()).long()
+            age_rts = torch.searchsorted(rts_csum[env_rts], u_rts[:, None], right=True).squeeze(-1)
+            slots_rts = (base + age_rts[:, None] + ar_seq) % T
+            state_rts = self._storage["state_rts"][env_rts[:, None], slots_rts]
+
+            env_idx = torch.cat([env_gt, env_rts], dim=0)
+            start_age = torch.cat([age_gt, age_rts], dim=0)
+            seq_slots = (base + start_age[:, None] + ar_seq) % T
+            state_seq = torch.cat([state_gt, state_rts], dim=0)
+            is_rts = torch.cat(
+                [
+                    torch.zeros(b_gt, dtype=torch.bool, device=dev),
+                    torch.ones(b_rts, dtype=torch.bool, device=dev),
+                ],
+                dim=0,
+            )
+        else:
+            env_idx = torch.multinomial((total > 0).float(), B, replacement=True)
+            u = (torch.rand(B, device=dev) * total[env_idx].float()).long()
+            start_age = torch.searchsorted(csum[env_idx], u[:, None], right=True).squeeze(-1)
+            seq_slots = (base + start_age[:, None] + ar_seq) % T
+            state_seq = self._storage["state"][env_idx[:, None], seq_slots]
+            is_rts = torch.zeros(B, dtype=torch.bool, device=dev)
+
         e_exp = env_idx[:, None]
 
         fields: dict[str, torch.Tensor] = {
-            "state": self._storage["state"][e_exp, seq_slots],                  # (B, H+1, 57)
+            "state": state_seq,                                                 # (B, H+1, 57) complete GT or RTS
             "action": self._storage["action"][e_exp, seq_slots[:, :-1]],        # (B, H, 22)
             "sim_ctx": self._storage["sim_ctx"][env_idx, seq_slots[:, 0]],      # (B, C)
         }
+        if self.enable_rts_supervision:
+            # Diagnostic-only flag (NEVER fed to Dynamics/Encoder/Actor/Critic)
+            fields["is_rts"] = is_rts
         if include_enc_history:
             if align_slow_anchor:
                 slow_age = self._locate_slow_anchor_age(

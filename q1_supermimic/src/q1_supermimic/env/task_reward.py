@@ -15,6 +15,11 @@ from supermimic.utils.gencoord_helpers import decompose_rep_state
 
 from q1_supermimic.assets.q1_asset import Q1_FOOT_SOLE_Z_OFFSET
 
+# Exact Q1 left-to-right foot lateral spacing d0 [m] when all 22 joints are at 0.0 rad
+# (verified identically via both URDF Q1LegKinematics and MuJoCo MjSpec FK:
+# left_ankle_roll_link y = +0.09055675 m, right_ankle_roll_link y = -0.09055657 m).
+Q1_ZERO_JOINT_FOOT_WIDTH_M: float = 0.18111332400988206
+
 
 # Per-joint posture regularization multipliers in canonical 22-DoF order:
 # Light on sagittal leg swing joints (hip_pitch, knee, ankle_pitch), stronger on
@@ -72,6 +77,11 @@ class Q1TaskRewardCfg:
     w_feet_min_distance: float = -15.0
     min_feet_xy_dist: float = 0.14
     min_feet_lat_dist: float = 0.12
+    # Independent one-sided Foot Width penalty (penalizes signed lateral spacing lat_sep < d0 ONLY;
+    # zero penalty & zero gradient when lat_sep >= d0, never enforces fixed width or ever-wider stance).
+    enable_foot_width_reward: bool = False
+    foot_width_d0: float = Q1_ZERO_JOINT_FOOT_WIDTH_M
+    w_foot_width: float = -8.0
     w_feet_ori: float = -1.0          # keep feet flat (penalize tiptoe/rolled ankles)
     w_feet_heading: float = -0.3      # keep toes aligned with torso heading
     w_feet_slip_soft: float = -0.5
@@ -269,6 +279,12 @@ def compute_q1_task_reward(
         (cfg.min_feet_xy_dist - feet_xy_dist).clamp(min=0.0) ** 2
         + (cfg.min_feet_lat_dist - lat_sep).clamp(min=0.0) ** 2
     )
+    if cfg.enable_foot_width_reward and cfg.w_foot_width != 0.0:
+        d0 = max(float(cfg.foot_width_d0), 1e-4)
+        width_deficit = (d0 - lat_sep).clamp(min=0.0) / d0
+        r_foot_width = cfg.w_foot_width * (width_deficit ** 2)
+    else:
+        r_foot_width = torch.zeros_like(lat_sep)
 
     # Flat-foot orientation (local +Z up -> projected world gravity [0,0,-1] has xy ≈ 0)
     g_world = torch.zeros_like(feet_pos_w)
@@ -329,7 +345,7 @@ def compute_q1_task_reward(
         r_lin + r_ang + r_upright + r_alive + r_swing + r_stand
         + r_height + r_vz + r_wxy + r_double_flight
         + r_act_rate + r_jlim + r_posture + r_jvel
-        + r_feet_dist + r_feet_ori + r_feet_heading + r_slip + r_torso_vel_align
+        + r_feet_dist + r_foot_width + r_feet_ori + r_feet_heading + r_slip + r_torso_vel_align
         + r_torso_ori + r_torso_wxy + r_foot_impact
     )
     reward = dt * total_rate
@@ -349,6 +365,7 @@ def compute_q1_task_reward(
         "joint_posture": dt * r_posture,
         "joint_vel": dt * r_jvel,
         "feet_min_dist": dt * r_feet_dist,
+        "foot_width": dt * r_foot_width,
         "feet_ori": dt * r_feet_ori,
         "feet_heading": dt * r_feet_heading,
         "feet_slip_soft": dt * r_slip,
