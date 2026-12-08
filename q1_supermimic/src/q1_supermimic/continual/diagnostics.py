@@ -425,7 +425,7 @@ def compute_mujoco_fd_jacobians(
 
 
 def _compare_jacobians(J_a: torch.Tensor, J_b: torch.Tensor) -> dict[str, float]:
-    """Compare Jacobian tensors of shape ``(N, ...)`` via cosine similarity + magnitude ratio + rel L2."""
+    """Compare Jacobian tensors of shape ``(N, ...)`` via cosine similarity + magnitude ratio + sign agreement + rel L2."""
     fa = J_a.reshape(J_a.shape[0], -1).float()
     fb = J_b.reshape(J_b.shape[0], -1).float()
     na = fa.norm(dim=-1).clamp(min=1e-8)
@@ -433,12 +433,17 @@ def _compare_jacobians(J_a: torch.Tensor, J_b: torch.Tensor) -> dict[str, float]
     cos = (fa * fb).sum(dim=-1) / (na * nb)
     mag_ratio = na / nb
     rel_l2 = (fa - fb).norm(dim=-1) / nb
+    # Sign consistency on non-trivial entries (|ref| > 5% of row max)
+    thr = 0.05 * fb.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+    sig_mask = fb.abs() > thr
+    sign_match = ((torch.sign(fa) == torch.sign(fb)) & sig_mask).float().sum(dim=-1) / sig_mask.float().sum(dim=-1).clamp(min=1.0)
     return {
         "cos_mean": round(float(cos.mean().item()), 4),
         "cos_min": round(float(cos.min().item()), 4),
         "mag_ratio_mean": round(float(mag_ratio.mean().item()), 4),
         "mag_ratio_min": round(float(mag_ratio.min().item()), 4),
         "mag_ratio_max": round(float(mag_ratio.max().item()), 4),
+        "sign_agree_mean": round(float(sign_match.mean().item()), 4),
         "norm_cand_mean": round(float(na.mean().item()), 4),
         "norm_ref_mean": round(float(nb.mean().item()), 4),
         "rel_l2_mean": round(float(rel_l2.mean().item()), 4),

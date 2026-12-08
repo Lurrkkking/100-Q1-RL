@@ -51,6 +51,7 @@ class ContinualWMCfg:
     wm_lr: float = 1e-4
     wm_horizon: int = 8
     new_fraction: float = 0.5
+    sim_rts_fraction: float = 0.0                     # Optional 3rd pool fraction (e.g. 0.25 SIM_GT + 0.25 SIM_RTS + 0.50 REAL)
     sim_gt_root_pos_nominal_error: float = 0.01       # SIM_GT stays strictly 0.01 m
     real_mocap_root_pos_nominal_error: float = 0.05   # Conservative initial scale for REAL_MOCAP
     real_est_root_pos_nominal_error: float = 0.05     # Bryson scale for REAL_EST
@@ -58,6 +59,11 @@ class ContinualWMCfg:
     real_est_state_loss_weight: float = 1.0
     use_confidence_weight: bool = True
     use_validity_mask: bool = True
+    # Selective module update flags for continual-learning mechanism ablations
+    update_dynamics: bool = True
+    update_slow_encoder: bool = True
+    update_fast_encoder: bool = True
+    update_latent_dynamics: bool = True
     min_age: int = 16
     align_slow_anchor: bool = False
     slow_interval: int = 24
@@ -81,9 +87,11 @@ class ContinualBPTTCfg:
     critic_epochs: int = 4
     critic_minibatches: int = 4
     new_start_fraction: float = 0.5
+    sim_rts_start_fraction: float = 0.0
     anchor_weight: float = 2.0
     anchor_batch: int = 512
-    anchor_new_fraction: float = 0.0                  # 0.0 = SIM_GT only; 0.5 = SIM+REAL dual-pool anchor
+    anchor_new_fraction: float = 0.0                  # 0.0 = SIM only; 0.5 = SIM+REAL dual-pool anchor
+    anchor_sim_rts_fraction: float = 0.0
     min_age: int = 16
     align_slow_anchor: bool = False
     slow_interval: int = 24
@@ -182,29 +190,92 @@ def train_continual_wm(
     hist_pool: ExperiencePool,
     new_pool: ExperiencePool,
     cfg: ContinualWMCfg,
+    *,
+    sim_rts_pool: ExperiencePool | None = None,
 ) -> dict[str, Any]:
     """Mixed-replay, provenance- & confidence-aware WM + Slow/Fast Encoder + LatentDyn update."""
     assert hist_pool.step_convention == STEP_CONVENTION_PRE
     assert new_pool.step_convention == STEP_CONVENTION_PRE
+    if sim_rts_pool is not None:
+        assert sim_rts_pool.step_convention == STEP_CONVENTION_PRE
 
     t_start = time.time()
     device = hist_pool.device
-    dyn = bundle.dynamics.train()
-    slow_enc = bundle.history_encoder.train()
-    fast_enc = bundle.fast_encoder.train()
-    ldyn = bundle.latent_dynamics.train()
+    dyn = bundle.dynamics
+    slow_enc = bundle.history_encoder
+    fast_enc = bundle.fast_encoder
+    ldyn = bundle.latent_dynamics
 
-    # Keep all normalizer running stats strictly frozen for continual stability
+    # Selective train/freeze per module (always keeping normalizer running stats frozen)
+    mod_specs = [
+        ("dynamics", dyn, bool(cfg.update_dynamics)),
+        ("slow_encoder", slow_enc, bool(cfg.update_slow_encoder)),
+        ("fast_encoder", fast_enc, bool(cfg.update_fast_encoder)),
+        ("latent_dynamics", ldyn, bool(cfg.update_latent_dynamics)),
+    ]
+    mods = []
+    updated_modules: list[str] = []
+    for name, mod, is_upd in mod_specs:
+        if is_upd:
+            mod.train()
+            for p in mod.parameters():
+                p.requires_grad_(True)
+            mods.append(mod)
+            updated_modules.append(name)
+        else:
+            mod.eval()
+            for p in mod.parameters():
+                p.requires_grad_(False)
+
     for mod in (dyn, ldyn):
         for n in mod.normalizers():
             n.eval()
     slow_enc.input_normalizer.eval()
     fast_enc.input_normalizer.eval()
 
-    mods = [dyn, slow_enc, fast_enc, ldyn]
-    params = [p for m in mods for p in m.parameters()]
-    for p in params:
-        p.requires_grad_(True)
+    H = int(cfg.wm_horizon)
+    L_s = int(slow_enc.history_length)
+    L_f = int(fast_enc.history_length)
+    b_new = int(round(cfg.wm_batch * cfg.new_fraction))
+    b_rts = int(round(cfg.wm_batch * cfg.sim_rts_fraction)) if (sim_rts_pool is not None and cfg.sim_rts_fraction > 0.0) else 0
+    b_old = cfg.wm_batch - b_new - b_rts
+    if b_old < 0:
+        raise ValueError(
+            f"Invalid WM batch fractions: new_fraction={cfg.new_fraction}, sim_rts_fraction={cfg.sim_rts_fraction}"
+        )
+
+    n_new_valid = int(new_pool.valid_wm_starts(H, cfg.min_age, respect_valid=cfg.use_validity_mask)[0].numel())
+    n_old_valid = int(hist_pool.valid_wm_starts(H, cfg.min_age, respect_valid=True)[0].numel())
+    n_rts_valid = (
+        int(sim_rts_pool.valid_wm_starts(H, cfg.min_age, respect_valid=True)[0].numel())
+        if sim_rts_pool is not None
+        else 0
+    )
+
+    if cfg.wm_steps <= 0 or len(mods) == 0:
+        return {
+            "wm_time_s": round(time.time() - t_start, 2),
+            "updated_modules": updated_modules,
+            "hist_provenance": hist_pool.provenance,
+            "sim_rts_provenance": sim_rts_pool.provenance if sim_rts_pool is not None else None,
+            "new_provenance": new_pool.provenance,
+            "batch_split": {"sim_gt": b_old, "sim_rts": b_rts, "new": b_new},
+            "wm_exposures": {
+                "sim_gt_windows": 0,
+                "sim_rts_windows": 0,
+                "new_windows": 0,
+                "n_new_valid_starts": n_new_valid,
+                "new_exposures_per_valid_start": 0.0,
+                "n_sim_gt_valid_starts": n_old_valid,
+                "n_sim_rts_valid_starts": n_rts_valid,
+            },
+            "sim_gt_root_pos_nominal_error_m": float(cfg.sim_gt_root_pos_nominal_error),
+            "real_mocap_root_pos_nominal_error_m": float(cfg.real_mocap_root_pos_nominal_error),
+            "real_est_root_pos_nominal_error_m": float(cfg.real_est_root_pos_nominal_error),
+            "loss_hist": [],
+        }
+
+    params = [p for m in mods for p in m.parameters() if p.requires_grad]
     opts = _build_q1_optimizers(mods, cfg.wm_lr, device=device)
 
     # SIM_GT nominal errors (unchanged V3 contract; root_pos defaults to 0.01 m)
@@ -220,12 +291,6 @@ def train_continual_wm(
     lam_fast = float(wm_cfg_dict["fast_pred_loss_weight"])
     lam_inv = float(wm_cfg_dict["consistency_loss_weight"])
 
-    H = int(cfg.wm_horizon)
-    L_s = int(slow_enc.history_length)
-    L_f = int(fast_enc.history_length)
-    b_new = int(round(cfg.wm_batch * cfg.new_fraction))
-    b_old = cfg.wm_batch - b_new
-
     gen = torch.Generator(device=device).manual_seed(cfg.seed)
     use_amp = str(device).startswith("cuda")
     loss_hist: list[dict[str, Any]] = []
@@ -236,6 +301,14 @@ def train_continual_wm(
             parts.append(
                 sample_wm_slice(
                     hist_pool, b_old, H, L_s, L_f, cfg.min_age, True, gen,
+                    align_slow_anchor=cfg.align_slow_anchor, slow_interval=cfg.slow_interval,
+                    pair_delta_min=cfg.pair_delta_min, pair_delta_max=cfg.pair_delta_max,
+                )
+            )
+        if b_rts > 0 and sim_rts_pool is not None:
+            parts.append(
+                sample_wm_slice(
+                    sim_rts_pool, b_rts, H, L_s, L_f, cfg.min_age, True, gen,
                     align_slow_anchor=cfg.align_slow_anchor, slow_interval=cfg.slow_interval,
                     pair_delta_min=cfg.pair_delta_min, pair_delta_max=cfg.pair_delta_max,
                 )
@@ -342,8 +415,20 @@ def train_continual_wm(
 
     return {
         "wm_time_s": round(time.time() - t_start, 2),
+        "updated_modules": updated_modules,
         "hist_provenance": hist_pool.provenance,
+        "sim_rts_provenance": sim_rts_pool.provenance if sim_rts_pool is not None else None,
         "new_provenance": new_pool.provenance,
+        "batch_split": {"sim_gt": b_old, "sim_rts": b_rts, "new": b_new},
+        "wm_exposures": {
+            "sim_gt_windows": int(b_old * cfg.wm_steps),
+            "sim_rts_windows": int(b_rts * cfg.wm_steps),
+            "new_windows": int(b_new * cfg.wm_steps),
+            "n_new_valid_starts": n_new_valid,
+            "new_exposures_per_valid_start": round(float(b_new * cfg.wm_steps / max(n_new_valid, 1)), 4),
+            "n_sim_gt_valid_starts": n_old_valid,
+            "n_sim_rts_valid_starts": n_rts_valid,
+        },
         "sim_gt_root_pos_nominal_error_m": float(cfg.sim_gt_root_pos_nominal_error),
         "real_mocap_root_pos_nominal_error_m": float(cfg.real_mocap_root_pos_nominal_error),
         "real_est_root_pos_nominal_error_m": float(cfg.real_est_root_pos_nominal_error),
@@ -361,6 +446,7 @@ def train_anchored_bptt(
     new_pool: ExperiencePool,
     cfg: ContinualBPTTCfg,
     *,
+    sim_rts_pool: ExperiencePool | None = None,
     save_actor_steps: tuple[int, ...] = (),
     save_actor_callback: Callable[[int, Any, torch.nn.Module], Any] | None = None,
 ) -> dict[str, Any]:
@@ -371,6 +457,8 @@ def train_anchored_bptt(
     """
     assert hist_pool.step_convention == STEP_CONVENTION_PRE
     assert new_pool.step_convention == STEP_CONVENTION_PRE
+    if sim_rts_pool is not None:
+        assert sim_rts_pool.step_convention == STEP_CONVENTION_PRE
 
     t_start = time.time()
     device = hist_pool.device
@@ -434,9 +522,23 @@ def train_anchored_bptt(
     L_f = int(fast_enc.history_length)
     H_a = int(bundle.history_length)
     b_new = int(round(cfg.bptt_batch * cfg.new_start_fraction))
-    b_old = cfg.bptt_batch - b_new
+    b_rts = int(round(cfg.bptt_batch * cfg.sim_rts_start_fraction)) if (sim_rts_pool is not None and cfg.sim_rts_start_fraction > 0.0) else 0
+    b_old = cfg.bptt_batch - b_new - b_rts
+    if b_old < 0:
+        raise ValueError(
+            f"Invalid BPTT start fractions: new={cfg.new_start_fraction}, sim_rts={cfg.sim_rts_start_fraction}"
+        )
     anc_new = int(round(cfg.anchor_batch * cfg.anchor_new_fraction))
-    anc_old = cfg.anchor_batch - anc_new
+    anc_rts = int(round(cfg.anchor_batch * cfg.anchor_sim_rts_fraction)) if (sim_rts_pool is not None and cfg.anchor_sim_rts_fraction > 0.0) else 0
+    anc_old = cfg.anchor_batch - anc_new - anc_rts
+    if anc_old < 0:
+        raise ValueError(
+            f"Invalid anchor fractions: new={cfg.anchor_new_fraction}, sim_rts={cfg.anchor_sim_rts_fraction}"
+        )
+
+    n_new_bptt_valid = int(new_pool.valid_bptt_starts(cfg.min_age, respect_valid=True)[0].numel())
+    b_sim_total = b_old + b_rts
+    anc_sim_total = anc_old + anc_rts
 
     gen = torch.Generator(device=device).manual_seed(cfg.seed)
     use_amp = str(device).startswith("cuda")
@@ -449,6 +551,13 @@ def train_anchored_bptt(
             parts.append(
                 sample_bptt_starts(
                     hist_pool, b_old, L_s, L_f, H_a, cfg.min_age, True, gen,
+                    align_slow_anchor=cfg.align_slow_anchor, slow_interval=cfg.slow_interval,
+                )
+            )
+        if b_rts > 0 and sim_rts_pool is not None:
+            parts.append(
+                sample_bptt_starts(
+                    sim_rts_pool, b_rts, L_s, L_f, H_a, cfg.min_age, True, gen,
                     align_slow_anchor=cfg.align_slow_anchor, slow_interval=cfg.slow_interval,
                 )
             )
@@ -524,6 +633,13 @@ def train_anchored_bptt(
                         align_slow_anchor=cfg.align_slow_anchor, slow_interval=cfg.slow_interval,
                     )
                 )
+            if anc_rts > 0 and sim_rts_pool is not None:
+                anc_parts.append(
+                    sample_bptt_starts(
+                        sim_rts_pool, anc_rts, L_s, L_f, H_a, cfg.min_age, True, gen,
+                        align_slow_anchor=cfg.align_slow_anchor, slow_interval=cfg.slow_interval,
+                    )
+                )
             if anc_new > 0:
                 anc_parts.append(
                     sample_bptt_starts(
@@ -561,10 +677,10 @@ def train_anchored_bptt(
                 a_cur = actor(td_cur).float()
             mse_per_sample = (a_cur - a_ref).pow(2).mean(dim=-1)
             loss_anc = mse_per_sample.mean()
-            if anc_old > 0:
-                anc_mse_old = float(mse_per_sample[:anc_old].mean().detach())
+            if anc_sim_total > 0:
+                anc_mse_old = float(mse_per_sample[:anc_sim_total].mean().detach())
             if anc_new > 0:
-                anc_mse_new = float(mse_per_sample[anc_old:].mean().detach())
+                anc_mse_new = float(mse_per_sample[anc_sim_total:].mean().detach())
 
         loss_actor = loss_rl + cfg.anchor_weight * loss_anc
         _optimize_step(
@@ -603,8 +719,8 @@ def train_anchored_bptt(
             logs.append({
                 "step": int(step),
                 "img_return": round(float(ret.detach().mean()), 4),
-                "img_return_old": round(float(ret[:b_old].detach().mean()), 4) if b_old > 0 else None,
-                "img_return_new": round(float(ret[b_old:].detach().mean()), 4) if b_new > 0 else None,
+                "img_return_old": round(float(ret[:b_sim_total].detach().mean()), 4) if b_sim_total > 0 else None,
+                "img_return_new": round(float(ret[b_sim_total:].detach().mean()), 4) if b_new > 0 else None,
                 "anchor_mse": round(float(loss_anc.detach()), 5),
                 "anchor_mse_old": round(anc_mse_old, 5),
                 "anchor_mse_new": round(anc_mse_new, 5),
@@ -617,6 +733,13 @@ def train_anchored_bptt(
 
     return {
         "bptt_time_s": round(time.time() - t_start, 2),
+        "bptt_exposures": {
+            "sim_gt_starts": int(b_old * cfg.bptt_steps),
+            "sim_rts_starts": int(b_rts * cfg.bptt_steps),
+            "new_starts": int(b_new * cfg.bptt_steps),
+            "n_new_valid_starts": n_new_bptt_valid,
+            "new_exposures_per_valid_start": round(float(b_new * cfg.bptt_steps / max(n_new_bptt_valid, 1)), 4),
+        },
         "bptt_log": logs,
         "saved_callbacks": saved_callbacks,
         "critic": critic,

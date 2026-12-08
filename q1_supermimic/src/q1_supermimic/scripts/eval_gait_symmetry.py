@@ -91,7 +91,7 @@ def _extract_swing_peaks_and_steps(
 
 @torch.no_grad()
 def evaluate_gait_and_symmetry(
-    ckpt_path: Path | str,
+    ckpt_path: Path | str | Any,
     *,
     device: str = "cuda:0",
     envs_per_regime: int = 4,
@@ -100,7 +100,8 @@ def evaluate_gait_and_symmetry(
     d0: float = Q1_ZERO_JOINT_FOOT_WIDTH_M,
     dr_preset: str | None = None,
 ) -> dict[str, Any]:
-    bundle = load_checkpoint_bundle(Path(ckpt_path), device=device)
+    bundle = ckpt_path if hasattr(ckpt_path, "actor") else load_checkpoint_bundle(Path(ckpt_path), device=device)
+    ckpt_label = "<in-memory-bundle>" if hasattr(ckpt_path, "actor") else str(ckpt_path)
     actor = bundle.actor.eval()
     slow_enc = bundle.history_encoder.eval() if bundle.history_encoder is not None else None
     fast_enc = bundle.fast_encoder.eval() if bundle.fast_encoder is not None else None
@@ -352,7 +353,7 @@ def evaluate_gait_and_symmetry(
         "fwd08_arm_rom_asym_pct": f8.get("arm_rom_asym_pct", 0.0),
         "fwd08_leg_rom_asym_pct": f8.get("leg_rom_asym_pct", 0.0),
     }
-    return {"ckpt": str(ckpt_path), "dr_preset": dr_preset, "summary": summary, "per_regime": per_regime}
+    return {"ckpt": ckpt_label, "dr_preset": dr_preset, "summary": summary, "per_regime": per_regime}
 
 
 def main() -> None:

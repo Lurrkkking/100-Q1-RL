@@ -367,6 +367,7 @@ def collect_paired_sim_gt_and_e1(
     imu_acc_4substep_mean: bool = False,
     include_rts: bool = False,
     rts_cfg: RTSCfg = RTS_ADAPT_S15_CFG,
+    rts_device: str = "cpu",
 ) -> dict[str, Any]:
     """Collect exact same-trajectory paired `SIM_GT`, `SIM_E1`, and optional `SIM_RTS` datasets."""
     ensure_ood_presets_registered()
@@ -697,7 +698,7 @@ def collect_paired_sim_gt_and_e1(
             reset_50=reset_50,
             dt_50=float(env_cfg.step_dt),
             rts_cfg=rts_cfg,
-            device="cpu",
+            device=rts_device,
             dtype=torch.float64,
         )
         result["sim_rts"] = {
