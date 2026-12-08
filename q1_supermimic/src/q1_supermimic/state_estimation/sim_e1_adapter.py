@@ -45,6 +45,12 @@ from q1_supermimic.scripts.evaluate import EVAL_REGIMES
 from supermimic.utils.gencoord_helpers import compute_gencoord_state
 
 from .adapter import integrate_episode_local_pose
+from .complementary_imu import (
+    COMP_RTS_IMU_FC1P5_LP15_CFG,
+    CompIMUCfg,
+    build_state57_from_comp_torch,
+    run_e1_rts_comp_200hz,
+)
 from .e0_kinematic import E0Cfg, E0KinematicEstimator
 from .e1_ekf import E1Cfg, E1ContactEKF, quat_wxyz_to_R
 from .q1_kinematics import DEFAULT_Q1_URDF
@@ -350,6 +356,62 @@ def run_rts_on_200hz_sim(
 
 
 @torch.no_grad()
+def run_comp_on_200hz_sim(
+    *,
+    q_200: np.ndarray | torch.Tensor,
+    dq_200: np.ndarray | torch.Tensor,
+    w_b_200: np.ndarray | torch.Tensor,
+    a_b_200: np.ndarray | torch.Tensor,
+    quat_200: np.ndarray | torch.Tensor,
+    t_200: np.ndarray | torch.Tensor,
+    reset_200: np.ndarray | torch.Tensor,
+    sample_idx_50: np.ndarray | torch.Tensor,
+    q_50: np.ndarray | torch.Tensor,
+    dq_50: np.ndarray | torch.Tensor,
+    w_b_50: np.ndarray | torch.Tensor,
+    quat_50: np.ndarray | torch.Tensor,
+    reset_50: np.ndarray | torch.Tensor,
+    dt_50: float = 0.02,
+    comp_cfg: CompIMUCfg = COMP_RTS_IMU_FC1P5_LP15_CFG,
+    rts_precomputed: dict[str, torch.Tensor | np.ndarray] | None = None,
+    include_e1: bool = False,
+    urdf_path: Path | str = DEFAULT_Q1_URDF,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float64,
+) -> dict[str, Any]:
+    """Run offline 200 Hz `Comp_RTS_IMU` + 50 Hz SO(3) pose re-integration on a 200 Hz sim stream."""
+    comp_out = run_e1_rts_comp_200hz(
+        t_200=t_200,
+        q_200=q_200,
+        dq_200=dq_200,
+        w_b_200=w_b_200,
+        a_b_200=a_b_200,
+        quat_200=quat_200,
+        reset_200=reset_200,
+        cfg=comp_cfg,
+        include_e1=include_e1,
+        rts_precomputed=rts_precomputed,
+        urdf_path=urdf_path,
+        device=device,
+        dtype=dtype,
+    )
+    res = build_state57_from_comp_torch(
+        comp_out=comp_out,
+        q_50=q_50,
+        dq_50=dq_50,
+        w_b_50=w_b_50,
+        quat_50=quat_50,
+        reset_50=reset_50,
+        sample_idx_50=sample_idx_50,
+        dt_50=dt_50,
+        reintegrate_pos=True,
+        device=device,
+    )
+    res["comp_raw"] = comp_out
+    return res
+
+
+@torch.no_grad()
 def collect_paired_sim_gt_and_e1(
     bundle: Any,
     spec: ShiftSpec,
@@ -367,9 +429,11 @@ def collect_paired_sim_gt_and_e1(
     imu_acc_4substep_mean: bool = False,
     include_rts: bool = False,
     rts_cfg: RTSCfg = RTS_ADAPT_S15_CFG,
+    include_comp: bool = False,
+    comp_cfg: CompIMUCfg = COMP_RTS_IMU_FC1P5_LP15_CFG,
     rts_device: str = "cpu",
 ) -> dict[str, Any]:
-    """Collect exact same-trajectory paired `SIM_GT`, `SIM_E1`, and optional `SIM_RTS` datasets."""
+    """Collect exact same-trajectory paired `SIM_GT`, `SIM_E1`, optional `SIM_RTS`, and optional `SIM_COMP`."""
     ensure_ood_presets_registered()
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -681,6 +745,7 @@ def collect_paired_sim_gt_and_e1(
         },
     }
 
+    rts_res: dict[str, Any] | None = None
     if include_rts:
         rts_res = run_rts_on_200hz_sim(
             q_200=q_200_in,
@@ -707,6 +772,7 @@ def collect_paired_sim_gt_and_e1(
             "conf": rts_res["conf_50"].cpu(),
             "valid": rts_res["valid_50"].cpu(),
             "provenance": PROVENANCE_REAL_EST,
+            "est_v_b_e1": torch.from_numpy(e1_out["v_b"]),
             "est_v_b_rts": rts_res["v_b_50"].cpu(),
             "est_v_b_std": rts_res["v_b_std_50"].cpu(),
             "est_z_rts": rts_res["z_50"].cpu(),
@@ -715,6 +781,51 @@ def collect_paired_sim_gt_and_e1(
             "est_reinit": rts_res["reinit_50"].cpu(),
         }
         result["rts_diag_raw"] = rts_res
+
+    if include_comp:
+        rts_pre = (
+            rts_res["rts_raw"]
+            if (rts_res is not None and comp_cfg.rts_cfg == rts_cfg)
+            else None
+        )
+        comp_res = run_comp_on_200hz_sim(
+            q_200=q_200_in,
+            dq_200=dq_200_in,
+            w_b_200=w_b_200_in,
+            a_b_200=a_b_200_in,
+            quat_200=quat_200,
+            t_200=t_200,
+            reset_200=reset_200,
+            sample_idx_50=sample_idx_50,
+            q_50=q_50_in,
+            dq_50=dq_50_in,
+            w_b_50=w_b_50_in,
+            quat_50=quat_50,
+            reset_50=reset_50,
+            dt_50=float(env_cfg.step_dt),
+            comp_cfg=comp_cfg,
+            rts_precomputed=rts_pre,
+            include_e1=False,
+            device=rts_device,
+            dtype=torch.float64,
+        )
+        result["sim_comp"] = {
+            **shared,
+            "state_57": comp_res["state_57"].cpu(),
+            "conf": comp_res["conf_50"].cpu(),
+            "valid": comp_res["valid_50"].cpu(),
+            "provenance": PROVENANCE_REAL_EST,
+            "estimator_type": comp_cfg.name,
+            "est_v_b_e1": torch.from_numpy(e1_out["v_b"]),
+            "est_v_b_rts": comp_res["v_b_rts_50"].cpu(),
+            "est_v_b_comp": comp_res["v_b_comp_50"].cpu(),
+            "est_v_b_std": comp_res["v_b_std_50"].cpu(),
+            "est_z_comp": comp_res["z_50"].cpu(),
+            "est_contact_prob": comp_res["contact_prob_50"].cpu(),
+            "est_slip": comp_res["slip_50"].cpu(),
+            "est_reinit": comp_res["reinit_50"].cpu(),
+        }
+        result["comp_diag_raw"] = comp_res
     return result
 
 
@@ -723,5 +834,6 @@ __all__ = [
     "env_step_capturing_200hz",
     "run_authoritative_e1_on_200hz_sim",
     "run_rts_on_200hz_sim",
+    "run_comp_on_200hz_sim",
     "collect_paired_sim_gt_and_e1",
 ]
