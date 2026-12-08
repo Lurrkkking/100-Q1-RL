@@ -182,21 +182,16 @@ def eval_multistep_sensitivity_and_return_grad_vs_mujoco(
     *,
     horizons: tuple[int, ...] = (1, 8, 24),
     return_horizon: int = 8,
+    return_horizons: tuple[int, ...] | None = None,
     n_probes: int = 8,
     eps: float = 0.01,
     gamma: float = 0.99,
     seed: int = 414,
 ) -> dict[str, Any]:
-    """Compare WM H1/H8/H24 multi-step action sensitivity and H8 BPTT return gradient directly vs MuJoCo FD.
-
-    For each probe state (s_0, a_0..a_{H-1}, c_0..c_{H-1}) from val_pool:
-      - Perturb ONLY a_0 by +-eps along all 22 action coordinates while executing fixed a_1..a_{H-1}.
-      - Compare WM autograd d(v_b[t+H])/da_0 and d(q_prop[t+H])/da_0 against true MuJoCo central FD.
-      - Compare WM autograd d(R_H)/da_0 against true MuJoCo central FD d(R_H_true)/da_0 where R_H is
-        the exact discounted Q1 task reward over H=return_horizon steps.
-    """
+    """Compare WM H1/H8/H24 multi-step action sensitivity and H8/H24 BPTT return gradients directly vs MuJoCo FD."""
     device = val_pool.device
-    max_h = max(max(horizons), return_horizon)
+    ret_hs = tuple(sorted(set(return_horizons))) if return_horizons is not None else (int(return_horizon),)
+    max_h = max(max(horizons), max(ret_hs))
     L_s = int(cand_bundle.history_encoder.history_length)
     L_f = int(cand_bundle.fast_encoder.history_length)
 
@@ -233,10 +228,11 @@ def eval_multistep_sensitivity_and_return_grad_vs_mujoco(
     A_dim = 22
     prop_idx = list(PROPULSION_JOINT_INDICES)
 
-    # 1. WM autograd multi-step sensitivity + H8 return gradient w.r.t. a_0
+    # 1. WM autograd multi-step sensitivity + H8/H24 return gradients w.r.t. a_0
     wm_J_vb: dict[int, torch.Tensor] = {h: torch.zeros((n_p, 3, A_dim), device=device) for h in horizons}
     wm_J_qp: dict[int, torch.Tensor] = {h: torch.zeros((n_p, len(prop_idx), A_dim), device=device) for h in horizons}
-    wm_g_ret = torch.zeros((n_p, A_dim), device=device)
+    wm_g_rets: dict[int, torch.Tensor] = {rh: torch.zeros((n_p, A_dim), device=device) for rh in ret_hs}
+    max_ret_h = max(ret_hs)
 
     for i in range(n_p):
         a0 = seq_a[i : i + 1, 0].detach().clone().requires_grad_(True)
@@ -246,10 +242,10 @@ def eval_multistep_sensitivity_and_return_grad_vs_mujoco(
             dyn, ldyn, rep0[i : i + 1], aux0[i : i + 1], a_seq_i, z_s[i : i + 1], z_f0[i : i + 1]
         )
 
-        # Discounted task reward over return_horizon steps (exact same compute_q1_task_reward!)
+        # Discounted task reward over each requested return horizon
         ret_i = torch.zeros((), device=device)
         pa_prev = prev_a0[i : i + 1]
-        for k in range(return_horizon):
+        for k in range(max_ret_h):
             a_k = a_seq_i[:, k]
             r_k, _ = compute_q1_task_reward(
                 aux_state=pred_aux[:, k],
@@ -266,8 +262,8 @@ def eval_multistep_sensitivity_and_return_grad_vs_mujoco(
             )
             ret_i = ret_i + (gamma ** k) * r_k[0]
             pa_prev = a_k
-
-        wm_g_ret[i] = torch.autograd.grad(ret_i, a0, retain_graph=True)[0][0].detach()
+            if (k + 1) in wm_g_rets:
+                wm_g_rets[k + 1][i] = torch.autograd.grad(ret_i, a0, retain_graph=True)[0][0].detach()
 
         for hi_idx, h in enumerate(horizons):
             _, _, pv, _, pq, _ = decompose_rep_state(pred_rep[:, h - 1])
@@ -302,7 +298,7 @@ def eval_multistep_sensitivity_and_return_grad_vs_mujoco(
 
     fd_J_vb: dict[int, torch.Tensor] = {h: torch.zeros((n_p, 3, A_dim), device=device) for h in horizons}
     fd_J_qp: dict[int, torch.Tensor] = {h: torch.zeros((n_p, len(prop_idx), A_dim), device=device) for h in horizons}
-    fd_g_ret = torch.zeros((n_p, A_dim), device=device)
+    fd_g_rets: dict[int, torch.Tensor] = {rh: torch.zeros((n_p, A_dim), device=device) for rh in ret_hs}
 
     with torch.no_grad():
         for i in range(n_p):
@@ -334,7 +330,7 @@ def eval_multistep_sensitivity_and_return_grad_vs_mujoco(
                 _, _, _, _, extras = env.step(acts)
                 s_post = extras["post_step_full_state"]
                 post_rep = compute_gencoord_state(s_post)
-                if k < return_horizon:
+                if k < max_ret_h:
                     r_k, _ = compute_q1_task_reward(
                         aux_state=s_post[:, :7],
                         rep_state=post_rep,
@@ -350,21 +346,25 @@ def eval_multistep_sensitivity_and_return_grad_vs_mujoco(
                     )
                     ret_sim = ret_sim + (gamma ** k) * r_k
                     pa_prev = acts
+                    if (k + 1) in fd_g_rets:
+                        fd_g_rets[k + 1][i] = (ret_sim[:A_dim] - ret_sim[A_dim:]) * inv_2eps
                 h_now = k + 1
                 if h_now in horizons:
                     _, _, pv, _, pq, _ = decompose_rep_state(post_rep)
                     fd_J_vb[h_now][i] = (pv[:A_dim] - pv[A_dim:]).transpose(0, 1) * inv_2eps
                     fd_J_qp[h_now][i] = (pq[:A_dim, prop_idx] - pq[A_dim:, prop_idx]).transpose(0, 1) * inv_2eps
 
-            fd_g_ret[i] = (ret_sim[:A_dim] - ret_sim[A_dim:]) * inv_2eps
-
     env.close()
 
+    primary_rh = ret_hs[0]
     out: dict[str, Any] = {
         "n_probes": n_p,
         "eps": eps,
-        "return_horizon": return_horizon,
-        "return_grad_wm_vs_mujoco_fd": _compare_jacobians(wm_g_ret, fd_g_ret),
+        "return_horizon": primary_rh,
+        "return_grad_wm_vs_mujoco_fd": _compare_jacobians(wm_g_rets[primary_rh], fd_g_rets[primary_rh]),
+        "return_grads_by_horizon": {
+            f"h{rh}": _compare_jacobians(wm_g_rets[rh], fd_g_rets[rh]) for rh in ret_hs
+        },
         "multistep_sensitivity": {},
     }
     for h in horizons:

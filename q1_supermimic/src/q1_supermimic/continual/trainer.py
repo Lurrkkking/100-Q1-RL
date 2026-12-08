@@ -31,6 +31,11 @@ from tensordict import TensorDict
 
 from q1_supermimic.algo.q1_learners import _build_q1_optimizers, _optimize_step, add_encoder_sensor_noise
 from q1_supermimic.algo.q1_models import build_q1_critic
+from q1_supermimic.algo.symmetry import (
+    mirror_q1_actor_td,
+    mirror_q1_dof,
+    mirror_q1_enc_frame,
+)
 from q1_supermimic.continual.pool import (
     PROVENANCE_IDS,
     PROVENANCE_REAL_EST,
@@ -92,6 +97,11 @@ class ContinualBPTTCfg:
     anchor_batch: int = 512
     anchor_new_fraction: float = 0.0                  # 0.0 = SIM only; 0.5 = SIM+REAL dual-pool anchor
     anchor_sim_rts_fraction: float = 0.0
+    # Actor-only mirror symmetry auxiliary loss on symmetric SIM replay pools ONLY (never REAL, never updates WM/Enc)
+    enable_mirror_loss: bool = False
+    mirror_loss_weight: float = 0.5
+    mirror_batch: int = 256
+    mirror_sim_rts_fraction: float = 0.5
     min_age: int = 16
     align_slow_anchor: bool = False
     slow_interval: int = 24
@@ -447,6 +457,8 @@ def train_anchored_bptt(
     cfg: ContinualBPTTCfg,
     *,
     sim_rts_pool: ExperiencePool | None = None,
+    mirror_sym_gt_pool: ExperiencePool | None = None,
+    mirror_sym_rts_pool: ExperiencePool | None = None,
     save_actor_steps: tuple[int, ...] = (),
     save_actor_callback: Callable[[int, Any, torch.nn.Module], Any] | None = None,
 ) -> dict[str, Any]:
@@ -541,8 +553,13 @@ def train_anchored_bptt(
     anc_sim_total = anc_old + anc_rts
 
     gen = torch.Generator(device=device).manual_seed(cfg.seed)
+    mir_gen = torch.Generator(device=device).manual_seed(cfg.seed + 7777)
     use_amp = str(device).startswith("cuda")
     logs: list[dict[str, Any]] = []
+    mirror_grad_telemetry: list[dict[str, Any]] = []
+    use_mirror = bool(cfg.enable_mirror_loss and cfg.mirror_loss_weight > 0.0)
+    mir_gt_pool = mirror_sym_gt_pool if mirror_sym_gt_pool is not None else hist_pool
+    mir_rts_pool = mirror_sym_rts_pool if mirror_sym_rts_pool is not None else sim_rts_pool
 
     for step in range(1, cfg.bptt_steps + 1):
         # 1. Mixed imagination start batch
@@ -682,7 +699,82 @@ def train_anchored_bptt(
             if anc_new > 0:
                 anc_mse_new = float(mse_per_sample[anc_sim_total:].mean().detach())
 
-        loss_actor = loss_rl + cfg.anchor_weight * loss_anc
+        # 3b. Optional Actor-only Mirror Symmetry Loss on symmetric SIM replay ONLY (never REAL, never updates WM/Enc)
+        loss_mir = torch.zeros((), device=device)
+        if use_mirror:
+            mir_rts_n = (
+                int(round(cfg.mirror_batch * cfg.mirror_sim_rts_fraction))
+                if (mir_rts_pool is not None and cfg.mirror_sim_rts_fraction > 0.0)
+                else 0
+            )
+            mir_gt_n = cfg.mirror_batch - mir_rts_n
+            mir_parts = []
+            if mir_gt_n > 0:
+                mir_parts.append(
+                    sample_bptt_starts(
+                        mir_gt_pool, mir_gt_n, L_s, L_f, H_a, cfg.min_age, True, mir_gen,
+                        align_slow_anchor=cfg.align_slow_anchor, slow_interval=cfg.slow_interval,
+                    )
+                )
+            if mir_rts_n > 0 and mir_rts_pool is not None:
+                mir_parts.append(
+                    sample_bptt_starts(
+                        mir_rts_pool, mir_rts_n, L_s, L_f, H_a, cfg.min_age, True, mir_gen,
+                        align_slow_anchor=cfg.align_slow_anchor, slow_interval=cfg.slow_interval,
+                    )
+                )
+            mir_b = {k: torch.cat([p[k] for p in mir_parts], dim=0) for k in mir_parts[0]}
+            with torch.no_grad():
+                sw_m = rep.add_proprio_noise(mir_b["sensor_window"])
+                eh_m = add_encoder_sensor_noise(
+                    mir_b["enc_history"], rep, slow_enc.cfg.torque_noise_std, slow_enc.cfg.imu_acc_noise_std
+                )
+                fh_m = add_encoder_sensor_noise(
+                    mir_b["fast_enc_history"], rep, fast_enc.cfg.torque_noise_std, fast_enc.cfg.imu_acc_noise_std
+                )
+                with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+                    zs_orig = slow_enc(eh_m, mir_b["enc_valid_mask"]).float()
+                    zf_orig = fast_enc(fh_m, mir_b["fast_enc_valid_mask"]).float()
+                    zs_mir = slow_enc(mirror_q1_enc_frame(eh_m), mir_b["enc_valid_mask"]).float()
+                    zf_mir = fast_enc(mirror_q1_enc_frame(fh_m), mir_b["fast_enc_valid_mask"]).float()
+                ctx_orig = torch.cat([zs_orig, zf_orig], dim=-1).detach()
+                ctx_mir = torch.cat([zs_mir, zf_mir], dim=-1).detach()
+            td_orig = TensorDict(
+                {"history": sw_m, "command": mir_b["command"], "context": ctx_orig},
+                batch_size=[cfg.mirror_batch],
+                device=device,
+            )
+            td_mir = mirror_q1_actor_td(td_orig, mirror_context=ctx_mir)
+            with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+                a_orig = actor(td_orig).float()
+                a_mir = actor(td_mir).float()
+            loss_mir = ((a_mir - mirror_q1_dof(a_orig)) ** 2).mean()
+
+        if use_mirror and step in (1, 10, 20, 40, cfg.bptt_steps):
+            def _flat_g(loss_term: torch.Tensor) -> torch.Tensor:
+                gs = torch.autograd.grad(loss_term, actor_params, retain_graph=True, allow_unused=True)
+                return torch.cat([
+                    (g.detach().float().reshape(-1) if g is not None else torch.zeros(p.numel(), device=device))
+                    for g, p in zip(gs, actor_params, strict=True)
+                ])
+            g_rl_v = _flat_g(loss_rl)
+            g_mir_v = _flat_g(cfg.mirror_loss_weight * loss_mir)
+            g_anc_v = _flat_g(cfg.anchor_weight * loss_anc) if cfg.anchor_weight > 0.0 else torch.zeros_like(g_rl_v)
+            n_rl = float(g_rl_v.norm().item())
+            n_mir = float(g_mir_v.norm().item())
+            n_anc = float(g_anc_v.norm().item())
+            cos_mr = float(torch.dot(g_rl_v, g_mir_v).item() / max(n_rl * n_mir, 1e-12))
+            mirror_grad_telemetry.append({
+                "step": int(step),
+                "mirror_mse": round(float(loss_mir.detach()), 6),
+                "grad_norm_rl": round(n_rl, 5),
+                "grad_norm_mir_weighted": round(n_mir, 5),
+                "grad_norm_anc_weighted": round(n_anc, 5),
+                "ratio_mir_over_rl": round(n_mir / max(n_rl, 1e-8), 4),
+                "cos_mir_rl": round(cos_mr, 4),
+            })
+
+        loss_actor = loss_rl + cfg.anchor_weight * loss_anc + (cfg.mirror_loss_weight * loss_mir if use_mirror else 0.0)
         _optimize_step(
             actor_opts, loss_actor, actor_params, max_norm=cfg.grad_clip_norm, clip_value=cfg.grad_clip_value
         )
@@ -724,6 +816,7 @@ def train_anchored_bptt(
                 "anchor_mse": round(float(loss_anc.detach()), 5),
                 "anchor_mse_old": round(anc_mse_old, 5),
                 "anchor_mse_new": round(anc_mse_new, 5),
+                "mirror_mse": round(float(loss_mir.detach()), 6) if use_mirror else 0.0,
                 "critic_loss": round(last_c_loss, 5),
                 "survival_end": round(float(survival.detach().mean()), 4),
             })
@@ -741,6 +834,7 @@ def train_anchored_bptt(
             "new_exposures_per_valid_start": round(float(b_new * cfg.bptt_steps / max(n_new_bptt_valid, 1)), 4),
         },
         "bptt_log": logs,
+        "mirror_grad_telemetry": mirror_grad_telemetry,
         "saved_callbacks": saved_callbacks,
         "critic": critic,
         "critic_state_dict": critic.state_dict(),

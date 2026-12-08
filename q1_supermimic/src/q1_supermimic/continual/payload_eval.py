@@ -343,6 +343,7 @@ def run_payload_episode(
 
     cmds = make_command_schedule(regime, eval_steps)
     vx_errs, vy_errs, wz_errs = [], [], []
+    vx_overshoots = []
     pitches, rolls, heights, foot_widths = [], [], [], []
     min_payload_leg_dist = float("inf")
     n_payload_leg_contacts = 0
@@ -400,6 +401,7 @@ def run_payload_episode(
             min_payload_leg_dist = min(min_payload_leg_dist, d_lk, d_rk)
 
         vx_errs.append((float(v_b[0]) - float(cmds[t, 0])) ** 2)
+        vx_overshoots.append(float(v_b[0]) - float(cmds[t, 0]))
         vy_errs.append((float(v_b[1]) - float(cmds[t, 1])) ** 2)
         wz_errs.append((float(w_b[2]) - float(cmds[t, 2])) ** 2)
         pitches.append(pitch)
@@ -418,17 +420,29 @@ def run_payload_episode(
         enc_mask = torch.cat([enc_mask[:, 1:], torch.ones((1, 1), dtype=torch.bool, device=device)], dim=1)
 
     fw = np.array(foot_widths, dtype=np.float64)
+    p_arr = np.array(pitches, dtype=np.float64)
+    r_arr = np.array(rolls, dtype=np.float64)
+    h_arr = np.array(heights, dtype=np.float64)
+    ov_arr = np.array(vx_overshoots, dtype=np.float64)
+    tail_vx_rmse = float(np.sqrt(np.mean(vx_errs[-min(100, len(vx_errs)):])))
     return {
         "regime": regime,
         "surv_s": round(steps_done * 0.02, 2),
         "survived": not fell,
         "vx_rmse": round(float(np.sqrt(np.mean(vx_errs))), 4),
+        "tail_recovery_vx_rmse": round(tail_vx_rmse, 4),
+        "peak_vx_overshoot": round(float(np.max(ov_arr)), 4),
         "vy_rmse": round(float(np.sqrt(np.mean(vy_errs))), 4),
         "vyaw_rmse": round(float(np.sqrt(np.mean(wz_errs))), 4),
-        "mean_pitch_deg": round(float(np.mean(pitches)), 2),
-        "abs_pitch_deg": round(float(np.mean(np.abs(pitches))), 2),
-        "abs_roll_deg": round(float(np.mean(np.abs(rolls))), 2),
-        "mean_z_m": round(float(np.mean(heights)), 4),
+        "mean_pitch_deg": round(float(np.mean(p_arr)), 2),
+        "abs_pitch_deg": round(float(np.mean(np.abs(p_arr))), 2),
+        "max_abs_pitch_deg": round(float(np.max(np.abs(p_arr))), 2),
+        "max_pitch_fwd_deg": round(float(np.max(p_arr)), 2),
+        "max_pitch_bwd_deg": round(float(np.min(p_arr)), 2),
+        "abs_roll_deg": round(float(np.mean(np.abs(r_arr))), 2),
+        "max_abs_roll_deg": round(float(np.max(np.abs(r_arr))), 2),
+        "mean_z_m": round(float(np.mean(h_arr)), 4),
+        "min_z_m": round(float(np.min(h_arr)), 4),
         "foot_width_mean_m": round(float(np.mean(fw)), 4),
         "foot_width_below_d0_pct": round(float(100.0 * np.mean(fw < d0)), 2),
         "payload_leg_min_dist_m": round(min_payload_leg_dist, 4) if payload_id >= 0 else None,
@@ -478,8 +492,14 @@ def eval_payload_suite(
                 "mean_surv_s": round(float(np.mean(surv_vals)), 3),
                 "surv_rate": round(surv_rate, 3),
                 "mean_vx_rmse": round(float(np.mean(vx_vals)), 4),
+                "mean_tail_recovery_vx_rmse": round(float(np.mean([r["tail_recovery_vx_rmse"] for r in per_reg.values()])), 4),
+                "max_vx_overshoot": round(float(max(r["peak_vx_overshoot"] for r in per_reg.values())), 4),
                 "mean_vy_rmse": round(float(np.mean(vy_vals)), 4),
                 "mean_vyaw_rmse": round(float(np.mean(wz_vals)), 4),
+                "max_abs_pitch_deg": round(float(max(r["max_abs_pitch_deg"] for r in per_reg.values())), 2),
+                "max_pitch_fwd_deg": round(float(max(r["max_pitch_fwd_deg"] for r in per_reg.values())), 2),
+                "max_abs_roll_deg": round(float(max(r["max_abs_roll_deg"] for r in per_reg.values())), 2),
+                "min_z_m": round(float(min(r["min_z_m"] for r in per_reg.values())), 4),
                 "foot_width_mean_m": round(float(np.mean(fw_vals)), 4),
                 "foot_width_below_d0_pct": round(float(np.mean(b_d0_vals)), 2),
                 "total_payload_leg_contacts": int(sum(contacts)),
