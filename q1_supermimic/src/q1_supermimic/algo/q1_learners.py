@@ -42,7 +42,12 @@ from q1_supermimic.algo.history_encoder import (
     compute_anchor_smoothing_weights,
 )
 from q1_supermimic.algo.q1_models import FastLatentDynamics
-from q1_supermimic.algo.symmetry import mirror_q1_actor_td, mirror_q1_dof, mirror_q1_enc_frame
+from q1_supermimic.algo.symmetry import (
+    mirror_q1_actor_td,
+    mirror_q1_dof,
+    mirror_q1_enc_frame,
+    mirror_q1_rep_state,
+)
 from q1_supermimic.env.task_wm_env import TaskWorldModelEnv
 
 
@@ -57,6 +62,25 @@ def _build_q1_optimizers(
         return build_optimizers(modules, lr, betas=betas, device=device)
     params = [p for m in modules for p in m.parameters()]
     return [torch.optim.Adam(params, lr=lr, betas=betas)]
+
+
+def _set_optimizers_lr(optimizers: list[torch.optim.Optimizer], lr: float) -> bool:
+    """Update optimizer LRs cleanly (in-place fill for GPU-tensor Adam LR; float assignment for Muon).
+
+    Returns ``True`` if any optimizer stores ``lr`` as a Python float (e.g. Muon), which requires
+    periodic CUDA-graph invalidation for the new LR to take effect inside captured replay.
+    """
+    has_float_lr = False
+    lr_f = float(lr)
+    for opt in optimizers:
+        for pg in opt.param_groups:
+            cur = pg["lr"]
+            if torch.is_tensor(cur):
+                cur.fill_(lr_f)
+            else:
+                pg["lr"] = lr_f
+                has_float_lr = True
+    return has_float_lr
 
 
 def _module_grad_norm(module: nn.Module, device: torch.device | str) -> torch.Tensor:
@@ -89,6 +113,13 @@ class _AsyncCapturedUpdate:
         self._graph: torch.cuda.CUDAGraph | None = None
         self._identity: list[int] = []
         self._outputs: dict[str, torch.Tensor] = {}
+
+    def reset_graph(self) -> None:
+        """Invalidate captured CUDA graph so updated float optimizer LRs (Muon) take effect."""
+        self._graph = None
+        self._outputs = {}
+        self._identity = []
+        self._warmup = 1
 
     def __call__(self, inputs: TensorDict) -> dict[str, torch.Tensor]:
         state = self._state()
@@ -160,10 +191,15 @@ class Q1WorldModelLearnerCfg(WorldModelLearnerCfg):
     # (strong direct supervision on LatentDynamics without collapsing FastEncoder).
     fast_pred_loss_weight: float = 0.005
 
+    # Optional WM LR scaling & cosine annealing (defaults preserve exact legacy constant wm.lr)
+    wm_lr_scale: float = 1.0
+    wm_lr_end_scale: float | None = None
+
 
 @dataclass
 class Q1PolicyLearnerCfg:
     lr: float = 2e-4
+    actor_lr_end: float | None = None
     critic_lr: float = 3e-4
     num_batches: int = 1
     batch_size: int = 2048
@@ -177,9 +213,10 @@ class Q1PolicyLearnerCfg:
     critic_epochs: int = 5
     critic_minibatches: int = 4
     use_cuda_graph: bool = True
-    # Independent Actor Mirror Symmetry Loss switch (updates Actor ONLY; Encoders strictly frozen)
+    # Independent Actor Mirror Symmetry Loss switch (updates Actor ONLY; WM/Encoders/Critic strictly frozen)
     enable_mirror_loss: bool = False
     mirror_loss_weight: float = 0.5
+    mirror_rollout_steps: tuple[int, ...] = (0,)
 
 
 class Q1WorldModelLearner:
@@ -222,7 +259,10 @@ class Q1WorldModelLearner:
             self._named_modules["latent_dynamics"] = latent_dynamics
         self._modules: list[nn.Module] = list(self._named_modules.values())
         self._all_params = [p for m in self._modules for p in m.parameters()]
-        self.optimizers = _build_q1_optimizers(self._modules, cfg.lr, device=device)
+        init_wm_lr = float(cfg.lr) * float(getattr(cfg, "wm_lr_scale", 1.0))
+        self.optimizers = _build_q1_optimizers(self._modules, init_wm_lr, device=device)
+        self._current_lr: float = init_wm_lr
+        self._captured_muon_lr: float = init_wm_lr
 
         self.loss_group_weights: dict[str, float] = {
             name: 1.0 / getattr(cfg, attr) ** 2
@@ -272,6 +312,23 @@ class Q1WorldModelLearner:
     @property
     def graph_captured(self) -> bool:
         return self._captured_update._graph is not None
+
+    @property
+    def current_lr(self) -> float:
+        return self._current_lr
+
+    def set_lr(self, new_lr: float, *, recapture_rel_tol: float = 0.04) -> None:
+        """Update WM optimizer LR cleanly (CUDA-graph-safe for both Adam tensor LR and Muon float LR)."""
+        lr_f = float(new_lr)
+        has_float_lr = _set_optimizers_lr(self.optimizers, lr_f)
+        self._current_lr = lr_f
+        if has_float_lr and self._captured_update._graph is not None:
+            rel = abs(lr_f - self._captured_muon_lr) / max(self._captured_muon_lr, 1e-12)
+            if rel >= recapture_rel_tol:
+                self._captured_update.reset_graph()
+                self._captured_muon_lr = lr_f
+        elif not self.graph_captured:
+            self._captured_muon_lr = lr_f
 
     def _graph_state(self) -> list[torch.Tensor]:
         mods: list[nn.Module] = [self.dynamics, self.representation]
@@ -727,6 +784,13 @@ class Q1ActorCriticLearner:
         self.critic_optimizers = _build_q1_optimizers(
             [self.critic], cfg.critic_lr, device=device
         )
+        self._current_actor_lr: float = float(cfg.lr)
+        self._captured_muon_lr: float = float(cfg.lr)
+        raw_steps = getattr(cfg, "mirror_rollout_steps", (0,))
+        self._mirror_steps: tuple[int, ...] = tuple(
+            sorted({int(s) for s in raw_steps if 0 <= int(s) < int(cfg.horizon)})
+        )
+        self._max_mirror_step: int = max(self._mirror_steps) if self._mirror_steps else 0
         self._v_max = self.wm_env.max_step_reward / (1.0 - cfg.gamma)
         self._captured_update = _AsyncCapturedUpdate(self._train_batch, self._graph_state)
 
@@ -737,6 +801,23 @@ class Q1ActorCriticLearner:
     @property
     def graph_captured(self) -> bool:
         return self._captured_update._graph is not None
+
+    @property
+    def current_actor_lr(self) -> float:
+        return self._current_actor_lr
+
+    def set_actor_lr(self, new_lr: float, *, recapture_rel_tol: float = 0.04) -> None:
+        """Update Actor optimizer LR cleanly (CUDA-graph-safe for both Adam tensor LR and Muon float LR)."""
+        lr_f = float(new_lr)
+        has_float_lr = _set_optimizers_lr(self.actor_optimizers, lr_f)
+        self._current_actor_lr = lr_f
+        if has_float_lr and self._captured_update._graph is not None:
+            rel = abs(lr_f - self._captured_muon_lr) / max(self._captured_muon_lr, 1e-12)
+            if rel >= recapture_rel_tol:
+                self._captured_update.reset_graph()
+                self._captured_muon_lr = lr_f
+        elif not self.graph_captured:
+            self._captured_muon_lr = lr_f
 
     def update(self, starts: Iterable[TensorDict]) -> dict[str, torch.Tensor]:
         self.actor.train()
@@ -882,20 +963,43 @@ class Q1ActorCriticLearner:
         survival = torch.ones_like(ret)
         rollout: list[TensorDict] = []
 
-        mirror_loss = torch.zeros((), device=obs.device)
-        use_mirror = bool(cfg.enable_mirror_loss and cfg.mirror_loss_weight > 0.0)
+        mirror_loss_sum = torch.zeros((), device=obs.device)
+        use_mirror = bool(cfg.enable_mirror_loss and cfg.mirror_loss_weight > 0.0 and len(self._mirror_steps) > 0)
         mir_ctx = start["mirror_context"] if (use_mirror and "mirror_context" in start.keys()) else None
+        multistep_mirror = bool(use_mirror and (len(self._mirror_steps) > 1 or self._mirror_steps != (0,)))
+        z_slow_mir: torch.Tensor | None = None
+        z_fast_mir: torch.Tensor | None = None
+        if multistep_mirror and mir_ctx is not None and self.wm_env.slow_fast_enabled:
+            assert self.wm_env.z_slow is not None
+            s_dim = int(self.wm_env.z_slow.shape[-1])
+            z_slow_mir = mir_ctx[..., :s_dim].detach()
+            z_fast_mir = mir_ctx[..., s_dim:].detach()
 
         for t in range(cfg.horizon):
             with torch.autocast("cuda", torch.bfloat16, enabled=obs.is_cuda):
                 actions = self.actor(obs).float()
-            if t == 0 and use_mirror:
-                # Actor-only mirror symmetry auxiliary loss on t=0 real start observations &
-                # frozen-Encoder mirrored Slow/Fast contexts (NEVER updates WM/Encoders).
-                obs_mir = mirror_q1_actor_td(obs, mirror_context=mir_ctx)
+            if use_mirror and (t in self._mirror_steps):
+                # Pure Actor-only mirror symmetry auxiliary loss on detached imagined observations &
+                # detached frozen-Encoder / frozen-LatentDynamics mirrored contexts.
+                # Strictly ZERO gradient to dynamics, latent_dynamics, history_encoder, fast_encoder, critic.
+                if z_slow_mir is not None and z_fast_mir is not None:
+                    mir_ctx_t = torch.cat([z_slow_mir, z_fast_mir], dim=-1)
+                else:
+                    mir_ctx_t = mir_ctx.detach() if mir_ctx is not None else None
+                obs_det = obs.detach()
+                obs_mir = mirror_q1_actor_td(obs_det, mirror_context=mir_ctx_t)
                 with torch.autocast("cuda", torch.bfloat16, enabled=obs.is_cuda):
-                    a_mir = self.actor(obs_mir).float()
-                mirror_loss = ((a_mir - mirror_q1_dof(actions)) ** 2).mean()
+                    a_cur_m = actions if t == 0 else self.actor(obs_det).float()
+                    a_mir_m = self.actor(obs_mir).float()
+                mirror_loss_sum = mirror_loss_sum + ((a_mir_m - mirror_q1_dof(a_cur_m)) ** 2).mean()
+            if z_slow_mir is not None and z_fast_mir is not None and t < self._max_mirror_step:
+                # Advance detached mirrored fast latent alongside frozen latent_dynamics (zero grad).
+                assert self.wm_env.latent_dynamics is not None
+                with torch.no_grad():
+                    rep_m = mirror_q1_rep_state(self.wm_env.rep_state.detach())
+                    act_m = mirror_q1_dof(actions.detach())
+                    with torch.autocast("cuda", torch.bfloat16, enabled=obs.is_cuda):
+                        z_fast_mir = self.wm_env.latent_dynamics(rep_m, act_m, z_slow_mir, z_fast_mir).float()
             next_obs, reward, term_prob, task_r, amp_r = self.wm_env.step(actions)
             rollout.append(
                 TensorDict(
@@ -909,6 +1013,8 @@ class Q1ActorCriticLearner:
             if cfg.survival_masking:
                 survival = survival * (1.0 - term_prob)
             obs = next_obs
+
+        mirror_loss = mirror_loss_sum / float(len(self._mirror_steps)) if use_mirror else mirror_loss_sum
 
         # Critic bootstrap (frozen critic parameters, gradient flows w.r.t. obs["critic"])
         self.critic.requires_grad_(False)

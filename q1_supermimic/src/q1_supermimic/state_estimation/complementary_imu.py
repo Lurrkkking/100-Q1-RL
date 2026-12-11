@@ -51,6 +51,12 @@ class CompIMUCfg:
     filter_order: int = 4
     fs_hz: float = 200.0
     max_gap_s: float = 0.05
+    # Optional anti-ringing LP applied on 200 Hz debiased IMU acceleration BEFORE disjoint window
+    # trapezoidal integration (used by `Comp_fc1p5_disjoint`; default None preserves legacy exact behavior).
+    acc_lp_hz: float | None = None
+    acc_lp_order: int = 2
+    acc_lp_causal: bool = False
+    disjoint_50hz_integrate: bool = False
 
 
 COMP_RTS_IMU_FC1P5_LP15_CFG: CompIMUCfg = CompIMUCfg(
@@ -73,9 +79,24 @@ COMP_RTS_IMU_FC1P5_RAW_CFG: CompIMUCfg = CompIMUCfg(
     max_gap_s=0.05,
 )
 
+COMP_RTS_IMU_FC1P5_DISJOINT_CFG: CompIMUCfg = CompIMUCfg(
+    name="Comp_fc1p5_disjoint",
+    rts_cfg=RTS_ADAPT_S15_CFG,
+    fc_cross_hz=1.5,
+    fc_high_lp_hz=None,
+    filter_order=4,
+    fs_hz=200.0,
+    max_gap_s=0.05,
+    acc_lp_hz=22.0,
+    acc_lp_order=2,
+    acc_lp_causal=False,
+    disjoint_50hz_integrate=True,
+)
+
 COMP_CONFIGS: dict[str, CompIMUCfg] = {
     "Comp_RTS_IMU_fc1p5_lp15": COMP_RTS_IMU_FC1P5_LP15_CFG,
     "Comp_RTS_IMU_fc1p5_raw": COMP_RTS_IMU_FC1P5_RAW_CFG,
+    "Comp_fc1p5_disjoint": COMP_RTS_IMU_FC1P5_DISJOINT_CFG,
 }
 
 
@@ -128,6 +149,9 @@ def fuse_complementary_imu_200hz_single(
     b_hi = a_hi = None
     if cfg.fc_high_lp_hz is not None and cfg.fc_high_lp_hz > cfg.fc_cross_hz:
         b_hi, a_hi = signal.butter(cfg.filter_order, min(0.95, cfg.fc_high_lp_hz / nyq), btype="low")
+    sos_acc = None
+    if cfg.acc_lp_hz is not None and cfg.acc_lp_hz > 0.0:
+        sos_acc = signal.butter(int(cfg.acc_lp_order), min(0.95, float(cfg.acc_lp_hz) / nyq), btype="low", output="sos")
 
     g_w = np.array([0.0, 0.0, -float(G)], dtype=np.float64)
     min_pad = 3 * max(len(a_lo), len(b_lo)) + 4
@@ -139,16 +163,35 @@ def fuse_complementary_imu_200hz_single(
         dt_s = np.clip(np.diff(t_arr[s:e]), 0.0, cfg.max_gap_s)
         f_b = a_b[s:e] - ba_sm[s:e]
         a_w = np.einsum("tij,tj->ti", R_sm[s:e], f_b) + g_w[None, :]
+        if sos_acc is not None:
+            if cfg.acc_lp_causal:
+                zi_base = signal.sosfilt_zi(sos_acc)
+                a_w_f = np.empty_like(a_w)
+                for ax in range(3):
+                    a_w_f[:, ax], _ = signal.sosfilt(sos_acc, a_w[:, ax], zi=zi_base * a_w[0, ax])
+                a_w = a_w_f
+            else:
+                a_w = signal.sosfiltfilt(sos_acc, a_w, axis=0)
+
         v_imu = np.zeros((L, 3), dtype=np.float64)
         v_imu[0] = v_anc[s]
-        v_imu[1:] = v_imu[0] + np.cumsum(0.5 * (a_w[:-1] + a_w[1:]) * dt_s[:, None], axis=0)
+        if cfg.disjoint_50hz_integrate:
+            # Explicit strictly-disjoint [t, t+20ms] (4-substep) trapezoidal velocity increments;
+            # NO velocity-level 15 Hz filtfilt is applied to the resulting 50 Hz sequence.
+            step_inc = 0.5 * (a_w[:-1] + a_w[1:]) * dt_s[:, None]
+            v_imu[1:] = v_imu[0] + np.cumsum(step_inc, axis=0)
+            # Slow < fc_cross_hz drift correction only (preserves exact disjoint high-freq Δv)
+            drift_lo = signal.filtfilt(b_lo, a_lo, v_anc[s:e] - v_imu, axis=0)
+            v_out[s:e] = v_imu + drift_lo
+        else:
+            v_imu[1:] = v_imu[0] + np.cumsum(0.5 * (a_w[:-1] + a_w[1:]) * dt_s[:, None], axis=0)
 
-        v_anc_lo = signal.filtfilt(b_lo, a_lo, v_anc[s:e], axis=0)
-        v_imu_lo = signal.filtfilt(b_lo, a_lo, v_imu, axis=0)
-        v_imu_hi = v_imu - v_imu_lo
-        if b_hi is not None and a_hi is not None:
-            v_imu_hi = signal.filtfilt(b_hi, a_hi, v_imu_hi, axis=0)
-        v_out[s:e] = v_anc_lo + v_imu_hi
+            v_anc_lo = signal.filtfilt(b_lo, a_lo, v_anc[s:e], axis=0)
+            v_imu_lo = signal.filtfilt(b_lo, a_lo, v_imu, axis=0)
+            v_imu_hi = v_imu - v_imu_lo
+            if b_hi is not None and a_hi is not None:
+                v_imu_hi = signal.filtfilt(b_hi, a_hi, v_imu_hi, axis=0)
+            v_out[s:e] = v_anc_lo + v_imu_hi
 
     return v_out
 
@@ -343,6 +386,7 @@ __all__ = [
     "CompIMUCfg",
     "COMP_RTS_IMU_FC1P5_LP15_CFG",
     "COMP_RTS_IMU_FC1P5_RAW_CFG",
+    "COMP_RTS_IMU_FC1P5_DISJOINT_CFG",
     "COMP_CONFIGS",
     "fuse_complementary_imu_200hz_single",
     "fuse_complementary_imu_200hz",

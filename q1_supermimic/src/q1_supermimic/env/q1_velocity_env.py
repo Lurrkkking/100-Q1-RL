@@ -7,7 +7,7 @@ functions as ``TaskWorldModelEnv`` so real env and imagination are 100% aligned.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import mujoco
 import torch
@@ -29,7 +29,7 @@ from q1_supermimic.assets.q1_asset import (
     Q1_INIT_POS_Z,
     get_q1_entity_cfg,
 )
-from q1_supermimic.env.q1_dr import Q1DRCfg, Q1DomainRandomizer
+from q1_supermimic.env.q1_dr import Q1DRCfg, Q1DomainRandomizer, Q1RealStyleDRCfg, Q1RealStyleDRHandler
 from q1_supermimic.env.task_reward import (
     Q1_POSTURE_WEIGHTS,
     Q1TaskRewardCfg,
@@ -83,6 +83,9 @@ class Q1VelocityEnvCfg:
 
     reward: Q1TaskRewardCfg = field(default_factory=Q1TaskRewardCfg)
     dr: Q1DRCfg = field(default_factory=Q1DRCfg)
+    # Independent Real-Style hardware DR switch (default False -> zero change to legacy D_group)
+    enable_realstyle_dr: bool = False
+    realstyle_dr: Q1RealStyleDRCfg = field(default_factory=Q1RealStyleDRCfg)
 
     @property
     def step_dt(self) -> float:
@@ -197,8 +200,36 @@ class Q1VelocityEnv:
         # Optional physically consistent Moderate DR (fixed per env or per episode)
         self.dr: Q1DomainRandomizer | None = None
         if cfg.dr.enabled or cfg.dr.eval_preset is not None:
-            self.dr = Q1DomainRandomizer(self.sim, self.robot, cfg.dr, device=device)
+            dr_cfg_eff = cfg.dr
+            if (
+                cfg.enable_realstyle_dr
+                and cfg.dr.eval_preset is None
+                and cfg.dr.realstyle_base_friction_range is None
+            ):
+                dr_cfg_eff = replace(
+                    cfg.dr,
+                    realstyle_base_friction_range=cfg.realstyle_dr.floor_friction_base_range,
+                )
+            self.dr = Q1DomainRandomizer(self.sim, self.robot, dr_cfg_eff, device=device)
             self.dr.apply()
+
+        # Optional CUDA-Graph-compatible 200 Hz Real-Style Hardware DR (isolated behind enable_realstyle_dr)
+        self._ctrl_ids = self.robot.indexing.ctrl_ids.to(device=device, dtype=torch.long)
+        self._joint_v_adr = self.robot.indexing.joint_v_adr.to(device=device, dtype=torch.long)
+        self.realstyle_dr: Q1RealStyleDRHandler | None = None
+        if cfg.enable_realstyle_dr:
+            lfoot_bid = int(self.robot.indexing.body_ids[self.robot.body_names.index("left_ankle_roll_link")].item())
+            rfoot_bid = int(self.robot.indexing.body_ids[self.robot.body_names.index("right_ankle_roll_link")].item())
+            self.realstyle_dr = Q1RealStyleDRHandler(
+                num_envs=self.num_envs,
+                physics_dt=cfg.physics_dt,
+                default_joint_pos=self.default_joint_pos,
+                effort_limits=self.effort_limits,
+                lfoot_bid=lfoot_bid,
+                rfoot_bid=rfoot_bid,
+                cfg=cfg.realstyle_dr,
+                device=device,
+            )
 
         # Runtime state buffers
         self.commands = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=device)
@@ -302,8 +333,21 @@ class Q1VelocityEnv:
 
         self.robot.write_root_state_to_sim(root_state, env_ids=env_ids)
         self.robot.write_joint_state_to_sim(q, qd, env_ids=env_ids)
+        if self.realstyle_dr is not None:
+            self.sim.data.qfrc_applied[env_ids, :] = 0.0
         self.sim.forward()
         self.scene.update(0.0)
+        if self.realstyle_dr is not None:
+            d_r = self.robot.data
+            a_raw = self.sim.data.sensordata[env_ids, self._imu_acc_adr : self._imu_acc_adr + 3]
+            self.realstyle_dr.reset_envs(
+                env_ids,
+                q_true=d_r.joint_pos[env_ids],
+                dq_true=d_r.joint_vel[env_ids],
+                w_true=d_r.root_link_ang_vel_b[env_ids],
+                a_true=a_raw,
+                quat_true=d_r.root_link_quat_w[env_ids],
+            )
 
         self.last_action[env_ids] = 0.0
         self.last_applied_torque[env_ids] = 0.0
@@ -334,9 +378,11 @@ class Q1VelocityEnv:
         )
 
     def get_actor_proprio(self) -> torch.Tensor:
-        """Return clean deploy-shape proprio ``(num_envs, 72)``:
+        """Return deploy-shape proprio ``(num_envs, 72)``:
         ``[projected_gravity(3), base_ang_vel(3), qj - q_def(22), vj(22), last_action(22)]``.
         """
+        if self.realstyle_dr is not None:
+            return self.realstyle_dr.get_actor_proprio(self.last_action)
         d = self.robot.data
         return torch.cat(
             [
@@ -350,8 +396,32 @@ class Q1VelocityEnv:
         )
 
     def get_imu_accel(self) -> torch.Tensor:
-        """Return MuJoCo accelerometer specific force ``(num_envs, 3)`` at ``imu_in_pelvis``."""
+        """Return accelerometer specific force ``(num_envs, 3)`` at ``imu_in_pelvis``."""
+        if self.realstyle_dr is not None:
+            return self.realstyle_dr.last_4sub_acc_mean.clone()
         return self.sim.data.sensordata[:, self._imu_acc_adr : self._imu_acc_adr + 3].clone()
+
+    def get_pre_200hz_sensors(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return instantaneous 200 Hz sensor tuple ``(q, dq, w_b, a_b, quat)`` for offline SIM_RTS."""
+        if self.realstyle_dr is not None:
+            rs = self.realstyle_dr
+            return (
+                rs.cur_q.clone(),
+                rs.cur_dq.clone(),
+                rs.cur_w_b.clone(),
+                rs.cur_a_b.clone(),
+                rs.cur_quat.clone(),
+            )
+        d = self.robot.data
+        return (
+            d.joint_pos.clone(),
+            d.joint_vel.clone(),
+            d.root_link_ang_vel_b.clone(),
+            self.get_imu_accel(),
+            d.root_link_quat_w.clone(),
+        )
 
     def get_observations(self) -> dict[str, torch.Tensor]:
         return {
@@ -392,24 +462,68 @@ class Q1VelocityEnv:
             sub_w_b = torch.empty((self.num_envs, dec, 3), dtype=torch.float32, device=self.device)
             sub_a_b = torch.empty((self.num_envs, dec, 3), dtype=torch.float32, device=self.device)
             sub_quat = torch.empty((self.num_envs, dec, 4), dtype=torch.float32, device=self.device)
-        for s_idx in range(self.cfg.decimation):
-            self.robot.set_joint_position_target(q_target)
-            self.scene.write_data_to_sim()
-            self.sim.step()
-            self.scene.update(self.cfg.physics_dt)
-            cur_tau = self.robot.data.actuator_force
-            tau_sum = tau_sum + cur_tau
-            max_tau = torch.maximum(max_tau, cur_tau.abs())
-            if capture_200hz:
+        if self.realstyle_dr is None:
+            for s_idx in range(self.cfg.decimation):
+                self.robot.set_joint_position_target(q_target)
+                self.scene.write_data_to_sim()
+                self.sim.step()
+                self.scene.update(self.cfg.physics_dt)
+                cur_tau = self.robot.data.actuator_force
+                tau_sum = tau_sum + cur_tau
+                max_tau = torch.maximum(max_tau, cur_tau.abs())
+                if capture_200hz:
+                    d_sub = self.robot.data
+                    sub_q[:, s_idx] = d_sub.joint_pos
+                    sub_dq[:, s_idx] = d_sub.joint_vel
+                    sub_w_b[:, s_idx] = d_sub.root_link_ang_vel_b
+                    sub_a_b[:, s_idx] = self.get_imu_accel()
+                    sub_quat[:, s_idx] = d_sub.root_link_quat_w
+            # Actual actuator-applied torque aggregated from 200 Hz substeps to 50 Hz via mean
+            self.last_applied_torque = tau_sum / float(self.cfg.decimation)
+        else:
+            rs = self.realstyle_dr
+            rs.snapshot_prev_frame()
+            acc_sum = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=self.device)
+            q_m = dq_m = w_m = a_m = quat_m = g_b_m = None
+            for s_idx in range(self.cfg.decimation):
+                d_cur = self.robot.data
+                tau_act, tau_fric = rs.substep_actuate(q_target, d_cur.joint_pos, d_cur.joint_vel)
+                self.sim.data.ctrl[:, self._ctrl_ids] = tau_act
+                self.sim.data.qfrc_applied[:, self._joint_v_adr] = -tau_fric
+                self.sim.step()
+                self.scene.update(self.cfg.physics_dt)
                 d_sub = self.robot.data
-                sub_q[:, s_idx] = d_sub.joint_pos
-                sub_dq[:, s_idx] = d_sub.joint_vel
-                sub_w_b[:, s_idx] = d_sub.root_link_ang_vel_b
-                sub_a_b[:, s_idx] = self.get_imu_accel()
-                sub_quat[:, s_idx] = d_sub.root_link_quat_w
-
-        # Actual actuator-applied torque aggregated from 200 Hz substeps to 50 Hz via mean
-        self.last_applied_torque = tau_sum / float(self.cfg.decimation)
+                a_true = self.sim.data.sensordata[:, self._imu_acc_adr : self._imu_acc_adr + 3]
+                q_m, dq_m, w_m, a_m, quat_m, g_b_m, tau_m = rs.substep_sense(
+                    q_true=d_sub.joint_pos,
+                    dq_true=d_sub.joint_vel,
+                    w_true=d_sub.root_link_ang_vel_b,
+                    a_true=a_true,
+                    quat_true=d_sub.root_link_quat_w,
+                    cfrc_ext=self.sim.data.cfrc_ext,
+                )
+                tau_sum = tau_sum + tau_m
+                acc_sum = acc_sum + a_m
+                max_tau = torch.maximum(max_tau, tau_act.abs())
+                if capture_200hz:
+                    sub_q[:, s_idx] = q_m
+                    sub_dq[:, s_idx] = dq_m
+                    sub_w_b[:, s_idx] = w_m
+                    sub_a_b[:, s_idx] = a_m
+                    sub_quat[:, s_idx] = quat_m
+            inv_dec = 1.0 / float(self.cfg.decimation)
+            self.last_applied_torque = tau_sum * inv_dec
+            assert q_m is not None and dq_m is not None and w_m is not None and a_m is not None and quat_m is not None and g_b_m is not None
+            rs.finalize_step(
+                q_m=q_m,
+                dq_m=dq_m,
+                w_m=w_m,
+                a_m=a_m,
+                quat_m=quat_m,
+                g_b_m=g_b_m,
+                acc_4sub_mean=acc_sum * inv_dec,
+                tau_4sub_mean=self.last_applied_torque,
+            )
         self.last_action = actions.clone()
         self.episode_length_buf += 1
         self.cmd_timer += 1

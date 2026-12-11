@@ -50,6 +50,7 @@ from typing import Any, Callable
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from rsl_rl.algorithms import PPO
 from rsl_rl.modules.distribution import GaussianDistribution
 from rsl_rl.storage import RolloutStorage
@@ -58,6 +59,13 @@ from tensordict import TensorDict
 
 from q1_supermimic.algo.q1_learners import _build_q1_optimizers, _optimize_step, add_encoder_sensor_noise
 from q1_supermimic.algo.q1_models import Q1TaskActor, build_q1_critic
+from q1_supermimic.algo.symmetry import (
+    mirror_q1_actor_obs,
+    mirror_q1_command,
+    mirror_q1_dof,
+    mirror_q1_enc_frame,
+    mirror_q1_rep_state,
+)
 from q1_supermimic.continual.pool import (
     STEP_CONVENTION_PRE,
     ExperiencePool,
@@ -231,6 +239,11 @@ class PPOWMEnvCfg:
     state_div_limit: float = 50.0  # Safety guard if WM diverges numerically
     reset_on_done: bool = True     # Partial in-place reset of fallen envs
     use_torch_compile: bool = False
+    # Optional mid-imagination gentle command switching on NEW-load slots only (default OFF)
+    new_cmd_switch_prob: float = 0.0
+    cmd_switch_step_range: tuple[int, int] = (12, 20)
+    # Optional paired mirrored observation/latent rollout for pure-Actor mirror_loss (default OFF)
+    enable_mirror_obs: bool = False
 
 
 class TaskWorldModelPPOAdapter:
@@ -253,6 +266,7 @@ class TaskWorldModelPPOAdapter:
         cfg: PPOWMEnvCfg,
         *,
         sim_rts_pool: ExperiencePool | None = None,
+        extra_anchored_pools: list[tuple[ExperiencePool, float]] | None = None,
         seed: int = 142,
     ) -> None:
         assert hist_pool.step_convention == STEP_CONVENTION_PRE
@@ -265,6 +279,9 @@ class TaskWorldModelPPOAdapter:
         self.hist_pool = hist_pool
         self.sim_rts_pool = sim_rts_pool
         self.new_pool = new_pool
+        self.extra_anchored_pools: list[tuple[ExperiencePool, float]] = list(extra_anchored_pools or [])
+        for ep, _ in self.extra_anchored_pools:
+            assert ep.step_convention == STEP_CONVENTION_PRE
         self.cfg = cfg
         self.device = hist_pool.device
         self.num_envs = int(cfg.num_envs)
@@ -302,22 +319,51 @@ class TaskWorldModelPPOAdapter:
         )
         self.max_step_reward = float(self.wm_env.max_step_reward)
 
-        # Fixed slot stratification: [0..n_old) -> SIM_GT, [n_old..n_old+n_rts) -> SIM_RTS, rest -> New
+        # Fixed slot stratification:
+        # [0..n_old) -> SIM_GT, [n_old..n_old+n_rts) -> SIM_RTS,
+        # [n_old+n_rts..n_sim_total) -> extra_anchored_pools (graduated/nominal anchors),
+        # [n_sim_total..num_envs) -> unanchored New target pool
         self.n_new = int(round(self.num_envs * cfg.new_start_fraction))
         self.n_rts = (
             int(round(self.num_envs * cfg.sim_rts_start_fraction))
             if (sim_rts_pool is not None and cfg.sim_rts_start_fraction > 0.0)
             else 0
         )
-        self.n_old = self.num_envs - self.n_new - self.n_rts
+        self.n_extra_anc: list[int] = [int(round(self.num_envs * float(frac))) for _, frac in self.extra_anchored_pools]
+        self.n_old = self.num_envs - self.n_new - self.n_rts - sum(self.n_extra_anc)
         if self.n_old < 0:
             raise ValueError(
-                f"Invalid start fractions: new={cfg.new_start_fraction}, rts={cfg.sim_rts_start_fraction}"
+                f"Invalid start fractions: new={cfg.new_start_fraction}, rts={cfg.sim_rts_start_fraction}, "
+                f"extra_anc={[f for _, f in self.extra_anchored_pools]}"
             )
-        self.n_sim_total = self.n_old + self.n_rts
+        self.n_sim_total = self.n_old + self.n_rts + sum(self.n_extra_anc)
+        self._extra_slices: list[tuple[int, int, ExperiencePool]] = []
+        cur_off = self.n_old + self.n_rts
+        for (ep, _), cnt in zip(self.extra_anchored_pools, self.n_extra_anc, strict=True):
+            self._extra_slices.append((cur_off, cur_off + cnt, ep))
+            cur_off += cnt
 
         self.gen = torch.Generator(device=self.device).manual_seed(int(seed))
         self.use_amp_autocast = str(self.device).startswith("cuda")
+        # Fixed per-slot source mask: True for old SIM_GT/SIM_RTS slots (anchor domain), False for new-load slots
+        self.old_slot_mask = (torch.arange(self.num_envs, device=self.device) < self.n_sim_total).unsqueeze(-1)
+
+        # Mid-imagination command switch state (active only when cfg.new_cmd_switch_prob > 0)
+        self._rollout_step: int = 0
+        self._switch_steps: torch.Tensor | None = None
+        self._switch_cmds: torch.Tensor | None = None
+        self._mild_start_cmds = torch.tensor(
+            [
+                [-0.35, 0.0, 0.0],
+                [+0.45, 0.0, 0.0],
+                [0.0, +0.28, 0.0],
+                [0.0, -0.28, 0.0],
+                [0.0, 0.0, +0.45],
+                [0.0, 0.0, -0.45],
+            ],
+            dtype=torch.float32,
+            device=self.device,
+        )
 
         # Diagnostics counters
         self.total_steps_executed: int = 0
@@ -325,6 +371,62 @@ class TaskWorldModelPPOAdapter:
         self.total_div_dones: int = 0
         self.total_clipped_elements: int = 0
         self.total_action_elements: int = 0
+        self.total_cmd_switches: int = 0
+
+        # Paired mirrored slow/fast latents (active only when cfg.enable_mirror_obs=True)
+        self.enable_mirror_obs: bool = bool(cfg.enable_mirror_obs)
+        self._z_slow_mir: torch.Tensor | None = None
+        self._z_fast_mir: torch.Tensor | None = None
+
+    def _attach_slot_mask(self, obs: TensorDict) -> TensorDict:
+        obs["is_old_slot"] = self.old_slot_mask
+        if self.enable_mirror_obs:
+            assert self._z_slow_mir is not None and self._z_fast_mir is not None
+            obs["mirror_history"] = mirror_q1_actor_obs(obs["history"])
+            obs["mirror_command"] = mirror_q1_command(obs["command"])
+            obs["mirror_context"] = torch.cat([self._z_slow_mir, self._z_fast_mir], dim=-1)
+        return obs
+
+    @torch.no_grad()
+    def _plan_new_cmd_switches(self, init_cmds: torch.Tensor) -> None:
+        """Schedule mid-rollout zero-stop or gentle-reversal command switches on new-load slots only."""
+        p_sw = float(self.cfg.new_cmd_switch_prob)
+        if p_sw <= 0.0 or self.n_new <= 0:
+            self._switch_steps = None
+            self._switch_cmds = None
+            return
+
+        lo_s, hi_s = int(self.cfg.cmd_switch_step_range[0]), int(self.cfg.cmd_switch_step_range[1])
+        sw_steps = torch.full((self.num_envs,), -1, dtype=torch.long, device=self.device)
+        sw_cmds = init_cmds.clone()
+
+        n_new = self.n_new
+        sl_new = slice(self.n_sim_total, self.num_envs)
+        pick = torch.rand((n_new,), generator=self.gen, device=self.device) < p_sw
+        if pick.any():
+            sel_steps = torch.randint(lo_s, hi_s + 1, (n_new,), generator=self.gen, device=self.device)
+            sw_steps[sl_new] = torch.where(pick, sel_steps, sw_steps[sl_new])
+
+            cur_new = init_cmds[sl_new]
+            # 50% zero-speed stop, 50% gentle reversal (or mild motion start if currently standing)
+            is_stop = torch.rand((n_new,), generator=self.gen, device=self.device) < 0.5
+            is_moving = cur_new.norm(dim=-1) >= 0.08
+            rev_cmd = torch.stack(
+                [
+                    (-0.75 * cur_new[:, 0]).clamp(-0.40, 0.50),
+                    (-0.75 * cur_new[:, 1]).clamp(-0.30, 0.30),
+                    (-0.75 * cur_new[:, 2]).clamp(-0.50, 0.50),
+                ],
+                dim=-1,
+            )
+            mild_idx = torch.randint(0, self._mild_start_cmds.shape[0], (n_new,), generator=self.gen, device=self.device)
+            mild_cmd = self._mild_start_cmds[mild_idx]
+            non_stop_cmd = torch.where(is_moving.unsqueeze(-1), rev_cmd, mild_cmd)
+            tgt_cmd = torch.where(is_stop.unsqueeze(-1), torch.zeros_like(cur_new), non_stop_cmd)
+            sw_cmds[sl_new] = torch.where(pick.unsqueeze(-1), tgt_cmd, cur_new)
+
+        self._switch_steps = sw_steps
+        self._switch_cmds = sw_cmds
 
     @torch.no_grad()
     def _sample_pool_td(self, pool: ExperiencePool, batch_n: int) -> TensorDict:
@@ -355,17 +457,26 @@ class TaskWorldModelPPOAdapter:
         with torch.autocast("cuda", torch.bfloat16, enabled=self.use_amp_autocast):
             z_s = self.slow_enc(eh, st["enc_valid_mask"]).float()
             z_f = self.fast_enc(fh, st["fast_enc_valid_mask"]).float()
+        fields: dict[str, torch.Tensor] = {
+            "state": st["state"],
+            "prev_action": st["prev_action"],
+            "command": st["command"],
+            "sensor_window": st["sensor_window"],
+            "pad_mask": st["pad_mask"],
+            "z_slow": z_s,
+            "z_fast": z_f,
+            "sim_ctx": torch.cat([z_s, z_f], dim=-1),
+        }
+        if self.enable_mirror_obs:
+            eh_mir = mirror_q1_enc_frame(eh)
+            fh_mir = mirror_q1_enc_frame(fh)
+            with torch.autocast("cuda", torch.bfloat16, enabled=self.use_amp_autocast):
+                z_s_mir = self.slow_enc(eh_mir, st["enc_valid_mask"]).float()
+                z_f_mir = self.fast_enc(fh_mir, st["fast_enc_valid_mask"]).float()
+            fields["z_slow_mir"] = z_s_mir
+            fields["z_fast_mir"] = z_f_mir
         return TensorDict(
-            {
-                "state": st["state"],
-                "prev_action": st["prev_action"],
-                "command": st["command"],
-                "sensor_window": st["sensor_window"],
-                "pad_mask": st["pad_mask"],
-                "z_slow": z_s,
-                "z_fast": z_f,
-                "sim_ctx": torch.cat([z_s, z_f], dim=-1),
-            },
+            fields,
             batch_size=[batch_n],
             device=self.device,
         )
@@ -378,10 +489,20 @@ class TaskWorldModelPPOAdapter:
             parts.append(self._sample_pool_td(self.hist_pool, self.n_old))
         if self.n_rts > 0 and self.sim_rts_pool is not None:
             parts.append(self._sample_pool_td(self.sim_rts_pool, self.n_rts))
+        for lo_e, hi_e, ep in self._extra_slices:
+            cnt = hi_e - lo_e
+            if cnt > 0:
+                parts.append(self._sample_pool_td(ep, cnt))
         if self.n_new > 0:
             parts.append(self._sample_pool_td(self.new_pool, self.n_new))
         td_start = torch.cat(parts, dim=0)
-        return self.wm_env.reset(td_start)
+        if self.enable_mirror_obs:
+            self._z_slow_mir = td_start["z_slow_mir"].detach().clone()
+            self._z_fast_mir = td_start["z_fast_mir"].detach().clone()
+        self._rollout_step = 0
+        obs = self.wm_env.reset(td_start)
+        self._plan_new_cmd_switches(self.wm_env.commands)
+        return self._attach_slot_mask(obs)
 
     @torch.no_grad()
     def reset_indices(self, done_mask: torch.Tensor) -> None:
@@ -392,7 +513,7 @@ class TaskWorldModelPPOAdapter:
 
         # Partition done_ids by stratum so each slot resets from its own pool
         m_old = done_ids < self.n_old
-        m_rts = (done_ids >= self.n_old) & (done_ids < self.n_sim_total)
+        m_rts = (done_ids >= self.n_old) & (done_ids < self.n_old + self.n_rts)
         m_new = done_ids >= self.n_sim_total
 
         id_groups: list[torch.Tensor] = []
@@ -405,6 +526,12 @@ class TaskWorldModelPPOAdapter:
             ids_r = done_ids[m_rts]
             id_groups.append(ids_r)
             td_groups.append(self._sample_pool_td(self.sim_rts_pool, int(ids_r.numel())))
+        for lo_e, hi_e, ep in self._extra_slices:
+            m_e = (done_ids >= lo_e) & (done_ids < hi_e)
+            if m_e.any():
+                ids_e = done_ids[m_e]
+                id_groups.append(ids_e)
+                td_groups.append(self._sample_pool_td(ep, int(ids_e.numel())))
         if m_new.any():
             ids_n = done_ids[m_new]
             id_groups.append(ids_n)
@@ -432,6 +559,10 @@ class TaskWorldModelPPOAdapter:
             assert w.z_slow is not None and w.z_fast is not None
             w.z_slow[ids] = zs_new
             w.z_fast[ids] = zf_new
+        if self.enable_mirror_obs:
+            assert self._z_slow_mir is not None and self._z_fast_mir is not None
+            self._z_slow_mir[ids] = batch["z_slow_mir"].detach()
+            self._z_fast_mir[ids] = batch["z_fast_mir"].detach()
         w.sim_ctx[ids] = ctx_new
         w.commands[ids] = cmd_new
         w.gait_phase[ids] = 0.0
@@ -441,6 +572,9 @@ class TaskWorldModelPPOAdapter:
 
         if w.history_length > 1:
             w._past_sensors[ids] = w._warmstart_past_sensors(batch)
+
+        if self._switch_steps is not None:
+            self._switch_steps[ids] = -1
 
         w._latest_sensor[ids] = w.representation.compute_actor_sensor(
             rep_new,
@@ -465,6 +599,16 @@ class TaskWorldModelPPOAdapter:
         n_clip = int(clipped_mask.sum().item())
         self.total_clipped_elements += n_clip
         self.total_action_elements += int(raw_actions.numel())
+
+        # Advance paired mirrored fast latent BEFORE wm_env.step mutates rep_state
+        if self.enable_mirror_obs and self.wm_env.latent_dynamics is not None:
+            assert self._z_slow_mir is not None and self._z_fast_mir is not None
+            rep_m = mirror_q1_rep_state(self.wm_env.rep_state.detach())
+            act_m = mirror_q1_dof(a_clipped.detach())
+            with torch.autocast("cuda", torch.bfloat16, enabled=self.use_amp_autocast):
+                self._z_fast_mir = self.wm_env.latent_dynamics(
+                    rep_m, act_m, self._z_slow_mir, self._z_fast_mir
+                ).float().detach()
 
         next_obs, total_reward, soft_term_prob, task_reward, amp_reward = self.wm_env.step(a_clipped)
 
@@ -491,9 +635,24 @@ class TaskWorldModelPPOAdapter:
         # Partial in-place reset of fallen env slots BEFORE returning next_obs
         # (Note: GAE uses `1 - dones[t] == 0` for these slots, so next_obs is NEVER
         # bootstrapped into the fallen episode; it starts a clean new episode at t+1!)
+        self._rollout_step += 1
+        need_refresh_obs = False
         if self.cfg.reset_on_done and done_bool.any():
             self.reset_indices(done_bool)
+            need_refresh_obs = True
+
+        # Optional mid-imagination gentle command switch on surviving new-load slots
+        if self._switch_steps is not None and self._switch_cmds is not None:
+            sw_mask = (self._switch_steps == self._rollout_step) & (~done_bool)
+            if sw_mask.any():
+                self.wm_env.commands[sw_mask] = self._switch_cmds[sw_mask]
+                self._switch_steps[sw_mask] = -1
+                self.total_cmd_switches += int(sw_mask.sum().item())
+                need_refresh_obs = True
+
+        if need_refresh_obs:
             next_obs = self.wm_env.get_observations()
+        next_obs = self._attach_slot_mask(next_obs)
 
         info = {
             "task_reward_mean": float(task_reward.mean().item()),
@@ -529,22 +688,34 @@ class AnchoredRslRlPPO(PPO):
         v_max: float | None = None,
         anchor_weight: float = 0.0,
         anchor_fn: Callable[[], tuple[torch.Tensor, torch.Tensor]] | None = None,
+        mirror_loss_weight: float = 0.0,
         actor_lr: float | None = None,
         critic_lr: float | None = None,
         lr_min: float = 1e-5,
         lr_max: float = 1e-3,
+        kl_mode: str = "global",
+        min_actor_lr: float | None = None,
+        max_actor_lr: float | None = None,
         **ppo_kwargs,
     ) -> None:
+        if kl_mode not in ("global", "max_sub"):
+            raise ValueError(f"Unsupported kl_mode={kl_mode!r}; expected 'global' or 'max_sub'")
         super().__init__(actor=actor, critic=critic, storage=storage, **ppo_kwargs)
         self.v_max = float(v_max) if v_max is not None else None
         self.anchor_weight = float(anchor_weight)
         self.anchor_fn = anchor_fn
-        self.lr_min = float(lr_min)
+        self.mirror_loss_weight = float(mirror_loss_weight)
+        self.min_actor_lr = float(lr_min if min_actor_lr is None else min_actor_lr)
+        self.lr_min = self.min_actor_lr
         self.lr_max = float(lr_max)
+        self.kl_mode = str(kl_mode)
+        self.max_actor_lr = float(max_actor_lr) if max_actor_lr is not None else None
+        self.actor_lr_cap = self.lr_max if self.max_actor_lr is None else min(self.lr_max, self.max_actor_lr)
+        self.actor_lr_floor = self.min_actor_lr
 
         # Allow distinct actor/critic LRs (using Adam, exact same optimizer family as rsl_rl)
         if actor_lr is not None or critic_lr is not None:
-            a_lr = float(actor_lr if actor_lr is not None else self.learning_rate)
+            a_lr = min(self.actor_lr_cap, float(actor_lr if actor_lr is not None else self.learning_rate))
             c_lr = float(critic_lr if critic_lr is not None else self.learning_rate)
             self.actor_lr = a_lr
             self.critic_lr = c_lr
@@ -557,6 +728,7 @@ class AnchoredRslRlPPO(PPO):
                 ]
             )
         else:
+            self.learning_rate = min(self.actor_lr_cap, self.learning_rate)
             self.actor_lr = self.learning_rate
             self.critic_lr = self.learning_rate
             self.critic_lr_ratio = 1.0
@@ -612,8 +784,13 @@ class AnchoredRslRlPPO(PPO):
         mean_surrogate_loss = 0.0
         mean_entropy = 0.0
         mean_kl = 0.0
+        mean_kl_old = 0.0
+        mean_kl_new = 0.0
+        mean_kl_eff = 0.0
         mean_ratio_clip_frac = 0.0
         mean_anchor_mse = 0.0
+        mean_mirror_loss = 0.0
+        mean_mirror_rmse = 0.0
 
         anc_cache: tuple[TensorDict, torch.Tensor] | None = (
             self.anchor_fn() if (self.anchor_weight > 0.0 and self.anchor_fn is not None) else None
@@ -632,22 +809,38 @@ class AnchoredRslRlPPO(PPO):
 
             with torch.inference_mode():
                 kl = self.actor.get_kl_divergence(batch.old_distribution_params, distribution_params)
-                kl_mean = float(torch.mean(kl).item())
-                mean_kl += kl_mean
+                kl_all = float(torch.mean(kl).item())
+                if "is_old_slot" in batch.observations.keys():
+                    old_mask = batch.observations["is_old_slot"].squeeze(-1).bool()
+                    new_mask = ~old_mask
+                    kl_old = float(kl[old_mask].mean().item()) if old_mask.any() else kl_all
+                    kl_new = float(kl[new_mask].mean().item()) if new_mask.any() else kl_all
+                else:
+                    kl_old = kl_all
+                    kl_new = kl_all
+                kl_eff = max(kl_old, kl_new) if self.kl_mode == "max_sub" else kl_all
+
+                mean_kl += kl_all
+                mean_kl_old += kl_old
+                mean_kl_new += kl_new
+                mean_kl_eff += kl_eff
 
                 if self.desired_kl is not None and self.schedule == "adaptive":
-                    if kl_mean > self.desired_kl * 2.0:
-                        self.learning_rate = max(self.lr_min, self.learning_rate / 1.5)
-                    elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
-                        self.learning_rate = min(self.lr_max, self.learning_rate * 1.5)
-                    if len(self.optimizer.param_groups) == 2:
-                        self.optimizer.param_groups[0]["lr"] = self.learning_rate
-                        self.optimizer.param_groups[1]["lr"] = min(
-                            self.lr_max * 2.0, self.learning_rate * self.critic_lr_ratio
-                        )
+                    if kl_eff > self.desired_kl * 2.0:
+                        self.learning_rate = max(self.actor_lr_floor, self.learning_rate / 1.5)
+                    elif kl_eff < self.desired_kl / 2.0 and kl_eff > 0.0:
+                        self.learning_rate = min(self.actor_lr_cap, self.learning_rate * 1.5)
                     else:
+                        self.learning_rate = min(self.actor_lr_cap, self.learning_rate)
+                    self.actor_lr = self.learning_rate
+                    if len(self.optimizer.param_groups) == 2:
+                        self.optimizer.param_groups[0]["lr"] = self.actor_lr
+                        self.critic_lr = min(self.lr_max * 2.0, self.actor_lr * self.critic_lr_ratio)
+                        self.optimizer.param_groups[1]["lr"] = self.critic_lr
+                    else:
+                        self.critic_lr = self.actor_lr
                         for pg in self.optimizer.param_groups:
-                            pg["lr"] = self.learning_rate
+                            pg["lr"] = self.actor_lr
 
             # Clipped PPO surrogate loss
             ratio = torch.exp(actions_log_prob - batch.old_actions_log_prob.squeeze(-1))
@@ -681,6 +874,25 @@ class AnchoredRslRlPPO(PPO):
                 loss = loss + self.anchor_weight * anc_mse
                 mean_anchor_mse += float(anc_mse.detach().item())
 
+            # Optional pure-Actor paired-latent mirror symmetry loss (zero grad to Critic/WM/Encoders)
+            if self.mirror_loss_weight > 0.0 and "mirror_context" in batch.observations.keys():
+                mu_orig = self.actor.deterministic_mean(batch.observations)
+                td_mir = TensorDict(
+                    {
+                        "history": batch.observations["mirror_history"],
+                        "command": batch.observations["mirror_command"],
+                        "context": batch.observations["mirror_context"],
+                    },
+                    batch_size=batch.observations.batch_size,
+                    device=batch.observations.device,
+                )
+                mu_mir = self.actor.deterministic_mean(td_mir)
+                mir_mse = F.mse_loss(mu_orig, mirror_q1_dof(mu_mir))
+                loss = loss + self.mirror_loss_weight * mir_mse
+                mir_val = float(mir_mse.detach().item())
+                mean_mirror_loss += mir_val
+                mean_mirror_rmse += float(math.sqrt(max(mir_val, 0.0)))
+
             self.optimizer.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
@@ -698,9 +910,17 @@ class AnchoredRslRlPPO(PPO):
             "surrogate": mean_surrogate_loss / num_updates,
             "entropy": mean_entropy / num_updates,
             "kl": mean_kl / num_updates,
+            "kl_all": mean_kl / num_updates,
+            "kl_old": mean_kl_old / num_updates,
+            "kl_new": mean_kl_new / num_updates,
+            "kl_eff": mean_kl_eff / num_updates,
             "ratio_clip_frac": mean_ratio_clip_frac / num_updates,
             "anchor_mse": mean_anchor_mse / num_updates,
-            "lr": float(self.learning_rate),
+            "mirror_loss": mean_mirror_loss / num_updates,
+            "mirror_rmse": mean_mirror_rmse / num_updates,
+            "lr": float(self.actor_lr),
+            "actor_lr": float(self.actor_lr),
+            "critic_lr": float(self.critic_lr),
             "std_mean": float(self.actor.distribution.std.mean().detach().item())
             if self.actor.distribution._distribution is not None
             else float(torch.exp(self.actor.distribution.log_std_param).mean().item()),
@@ -730,6 +950,9 @@ class PPOWMCfg:
     lr_max: float = 5e-4
     desired_kl: float = 0.01
     schedule: str = "adaptive"
+    kl_mode: str = "global"                # "global" (legacy default) or "max_sub" (max(kl_old, kl_new))
+    min_actor_lr: float | None = None      # Optional floor on actor_lr (None -> defaults to lr_min=1e-5; e.g. 1e-6)
+    max_actor_lr: float | None = None      # Optional safety cap on actor_lr (e.g. 1e-4)
     max_grad_norm: float = 1.0
     use_clipped_value_loss: bool = True
     init_std: float = 0.12
@@ -743,11 +966,15 @@ class PPOWMCfg:
     anchor_weight: float = 2.0
     anchor_batch: int = 512
     anchor_sim_rts_fraction: float = 0.50
+    mirror_loss_weight: float = 0.0
     min_age: int = 16
     align_slow_anchor: bool = False
     slow_interval: int = 24
     reset_on_done: bool = True
     use_torch_compile: bool = False
+    new_cmd_switch_prob: float = 0.0
+    cmd_switch_step_range: tuple[int, int] = (12, 20)
+    log_all_iters: bool = False
     seed: int = 142
 
 
@@ -766,7 +993,15 @@ def _make_sim_anchor_fn(
     gen: torch.Generator,
     device: str,
 ) -> Callable[[], tuple[TensorDict, torch.Tensor]]:
-    """Build SIM-only deterministic action anchor sampler (identical to `train_anchored_bptt`)."""
+    """Build SIM-only deterministic action anchor sampler (identical to `train_anchored_bptt`).
+
+    Target actions `a_ref` are computed strictly in float32 from the frozen original baseline
+    `ref_bundle` (original D_group_10500 Slow/Fast Encoders + Actor), never contaminated by
+    Post-WM encoder drift. Current policy input `td_cur` uses the active Post-WM encoders so
+    the Actor learns to stay anchored to baseline actions even under slight encoder shift.
+    """
+    if ref_bundle.actor is bundle.actor:
+        raise ValueError("ref_bundle.actor must be a distinct frozen baseline module, not aliased to bundle.actor!")
     slow_enc = bundle.history_encoder.eval()
     fast_enc = bundle.fast_encoder.eval()
     actor_ref = ref_bundle.actor.eval()
@@ -784,7 +1019,6 @@ def _make_sim_anchor_fn(
         else 0
     )
     anc_old = anchor_batch - anc_rts
-    use_amp = str(device).startswith("cuda")
 
     @torch.no_grad()
     def _sample() -> tuple[TensorDict, torch.Tensor]:
@@ -811,23 +1045,101 @@ def _make_sim_anchor_fn(
         fh_n = add_encoder_sensor_noise(
             anc["fast_enc_history"], rep, fast_enc.cfg.torque_noise_std, fast_enc.cfg.imu_acc_noise_std
         )
-        with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
-            zs_ref = slow_ref(eh_n, anc["enc_valid_mask"]).float()
-            zf_ref = fast_ref(fh_n, anc["fast_enc_valid_mask"]).float()
-            zs_cur = slow_enc(eh_n, anc["enc_valid_mask"]).float()
-            zf_cur = fast_enc(fh_n, anc["fast_enc_valid_mask"]).float()
-            td_ref = TensorDict(
-                {"history": sw_n, "command": anc["command"], "context": torch.cat([zs_ref, zf_ref], dim=-1)},
-                batch_size=[anchor_batch],
-                device=device,
-            )
-            a_ref = actor_ref(td_ref).float().detach()
+        zs_ref = slow_ref(eh_n, anc["enc_valid_mask"]).float()
+        zf_ref = fast_ref(fh_n, anc["fast_enc_valid_mask"]).float()
+        zs_cur = slow_enc(eh_n, anc["enc_valid_mask"]).float()
+        zf_cur = fast_enc(fh_n, anc["fast_enc_valid_mask"]).float()
+        td_ref = TensorDict(
+            {"history": sw_n, "command": anc["command"], "context": torch.cat([zs_ref, zf_ref], dim=-1)},
+            batch_size=[anchor_batch],
+            device=device,
+        )
+        a_ref = actor_ref(td_ref).float().detach()
         td_cur = TensorDict(
             {"history": sw_n, "command": anc["command"], "context": torch.cat([zs_cur, zf_cur], dim=-1)},
             batch_size=[anchor_batch],
             device=device,
         )
         return td_cur, a_ref
+
+    return _sample
+
+
+def _make_multi_anchor_fn(
+    bundle,
+    rep,
+    anchor_specs: list[tuple[ExperiencePool, float, Any]],
+    *,
+    anchor_batch: int,
+    min_age: int,
+    align_slow_anchor: bool,
+    slow_interval: int,
+    gen: torch.Generator,
+    device: str,
+) -> Callable[[], tuple[TensorDict, torch.Tensor]]:
+    """Multi-domain action anchor sampler where each graduated pool anchors to its own frozen ref bundle."""
+    slow_enc = bundle.history_encoder.eval()
+    fast_enc = bundle.fast_encoder.eval()
+    L_s = int(slow_enc.history_length)
+    L_f = int(fast_enc.history_length)
+    H_a = int(bundle.history_length)
+
+    w_sum = sum(float(w) for _, w, _ in anchor_specs)
+    counts = [int(round(anchor_batch * float(w) / max(w_sum, 1e-12))) for _, w, _ in anchor_specs]
+    diff = int(anchor_batch) - sum(counts)
+    if diff != 0:
+        counts[max(range(len(counts)), key=lambda i: counts[i])] += diff
+
+    frozen_specs: list[tuple[ExperiencePool, int, Any, Any, Any]] = []
+    for (pool, _, rb), cnt in zip(anchor_specs, counts, strict=True):
+        if cnt <= 0:
+            continue
+        if rb.actor is bundle.actor:
+            raise ValueError("Anchor ref_bundle.actor must be a distinct frozen baseline module!")
+        a_ref = rb.actor.eval()
+        s_ref = rb.history_encoder.eval()
+        f_ref = rb.fast_encoder.eval()
+        for m in (a_ref, s_ref, f_ref):
+            m.requires_grad_(False)
+        frozen_specs.append((pool, cnt, a_ref, s_ref, f_ref))
+
+    @torch.no_grad()
+    def _sample() -> tuple[TensorDict, torch.Tensor]:
+        td_cur_parts: list[TensorDict] = []
+        a_ref_parts: list[torch.Tensor] = []
+        for pool, cnt, a_ref_mod, s_ref_mod, f_ref_mod in frozen_specs:
+            anc = sample_bptt_starts(
+                pool, cnt, L_s, L_f, H_a, min_age, True, gen,
+                align_slow_anchor=align_slow_anchor, slow_interval=slow_interval,
+            )
+            sw_n = rep.add_proprio_noise(anc["sensor_window"])
+            eh_n = add_encoder_sensor_noise(
+                anc["enc_history"], rep, slow_enc.cfg.torque_noise_std, slow_enc.cfg.imu_acc_noise_std
+            )
+            fh_n = add_encoder_sensor_noise(
+                anc["fast_enc_history"], rep, fast_enc.cfg.torque_noise_std, fast_enc.cfg.imu_acc_noise_std
+            )
+            zs_ref = s_ref_mod(eh_n, anc["enc_valid_mask"]).float()
+            zf_ref = f_ref_mod(fh_n, anc["fast_enc_valid_mask"]).float()
+            zs_cur = slow_enc(eh_n, anc["enc_valid_mask"]).float()
+            zf_cur = fast_enc(fh_n, anc["fast_enc_valid_mask"]).float()
+            td_ref = TensorDict(
+                {"history": sw_n, "command": anc["command"], "context": torch.cat([zs_ref, zf_ref], dim=-1)},
+                batch_size=[cnt],
+                device=device,
+            )
+            a_ref_parts.append(a_ref_mod(td_ref).float().detach())
+            td_cur_parts.append(
+                TensorDict(
+                    {"history": sw_n, "command": anc["command"], "context": torch.cat([zs_cur, zf_cur], dim=-1)},
+                    batch_size=[cnt],
+                    device=device,
+                )
+            )
+        td_all = torch.cat(td_cur_parts, dim=0)
+        a_all = torch.cat(a_ref_parts, dim=0)
+        perm = torch.randperm(int(a_all.shape[0]), generator=gen, device=device)
+        return td_all[perm], a_all[perm]
 
     return _sample
 
@@ -843,6 +1155,7 @@ def train_ppo_wm(
     cfg: PPOWMCfg,
     *,
     sim_rts_pool: ExperiencePool | None = None,
+    extra_anchored_pools: list[tuple[ExperiencePool, float, Any]] | None = None,
     save_iters: tuple[int, ...] = (),
     save_callback: Callable[[int, Any, torch.nn.Module, dict[str, Any]], Any] | None = None,
 ) -> dict[str, Any]:
@@ -881,9 +1194,21 @@ def train_ppo_wm(
         slow_interval=cfg.slow_interval,
         reset_on_done=cfg.reset_on_done,
         use_torch_compile=cfg.use_torch_compile,
+        new_cmd_switch_prob=cfg.new_cmd_switch_prob,
+        cmd_switch_step_range=cfg.cmd_switch_step_range,
+        enable_mirror_obs=(cfg.mirror_loss_weight > 0.0),
     )
+    extra_adapter_pools = [(p, f) for (p, f, _) in extra_anchored_pools] if extra_anchored_pools else None
     adapter = TaskWorldModelPPOAdapter(
-        bundle, rep, tmp_env, hist_pool, new_pool, env_cfg, sim_rts_pool=sim_rts_pool, seed=cfg.seed
+        bundle,
+        rep,
+        tmp_env,
+        hist_pool,
+        new_pool,
+        env_cfg,
+        sim_rts_pool=sim_rts_pool,
+        extra_anchored_pools=extra_adapter_pools,
+        seed=cfg.seed,
     )
     v_max = adapter.max_step_reward / (1.0 - cfg.gamma)
 
@@ -908,8 +1233,28 @@ def train_ppo_wm(
     )
 
     anc_gen = torch.Generator(device=device).manual_seed(int(cfg.seed) + 3333)
-    anchor_fn = (
-        _make_sim_anchor_fn(
+    if cfg.anchor_weight > 0.0 and extra_anchored_pools:
+        anc_specs: list[tuple[ExperiencePool, float, Any]] = []
+        if adapter.n_old > 0:
+            anc_specs.append((hist_pool, float(adapter.n_old), ref_bundle))
+        if adapter.n_rts > 0 and sim_rts_pool is not None:
+            anc_specs.append((sim_rts_pool, float(adapter.n_rts), ref_bundle))
+        for (ep, _, erb), cnt in zip(extra_anchored_pools, adapter.n_extra_anc, strict=True):
+            if cnt > 0:
+                anc_specs.append((ep, float(cnt), erb))
+        anchor_fn = _make_multi_anchor_fn(
+            bundle,
+            rep,
+            anc_specs,
+            anchor_batch=cfg.anchor_batch,
+            min_age=cfg.min_age,
+            align_slow_anchor=cfg.align_slow_anchor,
+            slow_interval=cfg.slow_interval,
+            gen=anc_gen,
+            device=device,
+        )
+    elif cfg.anchor_weight > 0.0:
+        anchor_fn = _make_sim_anchor_fn(
             bundle,
             ref_bundle,
             rep,
@@ -923,9 +1268,8 @@ def train_ppo_wm(
             gen=anc_gen,
             device=device,
         )
-        if cfg.anchor_weight > 0.0
-        else None
-    )
+    else:
+        anchor_fn = None
 
     alg = AnchoredRslRlPPO(
         actor=actor_w,
@@ -949,10 +1293,14 @@ def train_ppo_wm(
         v_max=v_max,
         anchor_weight=cfg.anchor_weight,
         anchor_fn=anchor_fn,
+        mirror_loss_weight=cfg.mirror_loss_weight,
         actor_lr=cfg.actor_lr,
         critic_lr=cfg.critic_lr,
         lr_min=cfg.lr_min,
         lr_max=cfg.lr_max,
+        kl_mode=cfg.kl_mode,
+        min_actor_lr=cfg.min_actor_lr,
+        max_actor_lr=cfg.max_actor_lr,
     )
 
     # One-time Triton JIT compile warmup when use_torch_compile=True (timed separately, zero model update)
@@ -972,6 +1320,7 @@ def train_ppo_wm(
         adapter.total_div_dones = 0
         adapter.total_clipped_elements = 0
         adapter.total_action_elements = 0
+        adapter.total_cmd_switches = 0
         torch.cuda.synchronize(device)
         compile_warmup_s = time.perf_counter() - t_c0
 
@@ -1098,7 +1447,7 @@ def train_ppo_wm(
         roll_tps = imagined_transitions / max(rollout_wall_s, 1e-6)
         train_tps = imagined_transitions / max(train_wall_s, 1e-6)
 
-        if it in (1, 2, 5, 10, 15, cfg.num_iterations) or (it % log_every == 0) or (it in save_iters):
+        if cfg.log_all_iters or it in (1, 2, 5, 10, 15, cfg.num_iterations) or (it % log_every == 0) or (it in save_iters):
             logs.append(
                 {
                     "iter": int(it),
@@ -1123,9 +1472,17 @@ def train_ppo_wm(
                     "surrogate_loss": round(loss_dict["surrogate"], 5),
                     "entropy": round(loss_dict["entropy"], 4),
                     "kl": round(loss_dict["kl"], 5),
+                    "kl_all": round(loss_dict["kl_all"], 5),
+                    "kl_old": round(loss_dict["kl_old"], 5),
+                    "kl_new": round(loss_dict["kl_new"], 5),
+                    "kl_eff": round(loss_dict["kl_eff"], 5),
                     "ratio_clip_frac": round(loss_dict["ratio_clip_frac"], 4),
                     "anchor_mse": round(loss_dict["anchor_mse"], 5),
+                    "mirror_loss": round(loss_dict["mirror_loss"], 6),
+                    "mirror_rmse": round(loss_dict["mirror_rmse"], 5),
                     "lr": round(loss_dict["lr"], 6),
+                    "actor_lr": round(loss_dict["actor_lr"], 6),
+                    "critic_lr": round(loss_dict["critic_lr"], 6),
                     "std_mean": round(loss_dict["std_mean"], 4),
                 }
             )
@@ -1143,7 +1500,15 @@ def train_ppo_wm(
                 "peak_vram_mb": round(peak_vram_mb, 1),
                 "std_mean": round(loss_dict["std_mean"], 4),
                 "kl": round(loss_dict["kl"], 5),
+                "kl_all": round(loss_dict["kl_all"], 5),
+                "kl_old": round(loss_dict["kl_old"], 5),
+                "kl_new": round(loss_dict["kl_new"], 5),
+                "kl_eff": round(loss_dict["kl_eff"], 5),
+                "actor_lr": round(loss_dict["actor_lr"], 6),
+                "critic_lr": round(loss_dict["critic_lr"], 6),
                 "anchor_mse": round(loss_dict["anchor_mse"], 5),
+                "mirror_loss": round(loss_dict["mirror_loss"], 6),
+                "mirror_rmse": round(loss_dict["mirror_rmse"], 5),
                 "img_return": round(mean_ret, 4),
                 "img_return_new": round(ret_new, 4),
             }
@@ -1163,6 +1528,7 @@ def train_ppo_wm(
             "total_steps_executed": adapter.total_steps_executed,
             "total_hard_dones": adapter.total_hard_dones,
             "total_div_dones": adapter.total_div_dones,
+            "total_cmd_switches": adapter.total_cmd_switches,
             "overall_clip_frac": round(adapter.total_clipped_elements / max(adapter.total_action_elements, 1), 8),
         },
         "ppo_log": logs,

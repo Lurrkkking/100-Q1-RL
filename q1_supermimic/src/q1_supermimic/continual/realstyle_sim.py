@@ -701,17 +701,22 @@ class RealStyleQ1Stepper:
         }
 
     def get_true_state57(self) -> np.ndarray:
-        """Return exact 57D MuJoCo ground-truth state [p_w(3), quat(4), q(22), v_w(3), w_b(3), dq(22)]."""
+        """Return exact 57D GenCoord ground-truth state [p_w(3), quat(4), q(22), v_w(3), w_w(3), dq(22)].
+
+        MuJoCo free-joint `qvel[3:6]` is body-frame angular velocity `w_b`, while canonical GenCoord
+        `state_57[32:35]` (matching `Q1VelocityEnv.get_full_state` and `run_rts_on_200hz_sim`) stores
+        world-frame angular velocity `w_w = R @ w_b`.
+        """
         R = _quat_to_rotmat(self.data.qpos[3:7])
-        w_w = self.data.qvel[3:6]
-        w_b = R.T @ w_w
+        w_b = self.data.qvel[3:6]
+        w_w = R @ w_b
         return np.concatenate(
             [
                 self.data.qpos[0:3],
                 self.data.qpos[3:7],
                 self.data.qpos[self.qpos_idx],
                 self.data.qvel[0:3],
-                w_b,
+                w_w,
                 self.data.qvel[self.dof_idx],
             ]
         ).astype(np.float32)

@@ -93,6 +93,7 @@ class ExperiencePool:
         sample_valid: torch.Tensor | None = None,
         timestamp: torch.Tensor | None = None,
         episode_id: torch.Tensor | None = None,
+        rts_chunk_id: torch.Tensor | None = None,
         context_refresh_anchor: torch.Tensor | None = None,
         step_dt: float = 0.02,
         max_dt_gap: float | None = None,
@@ -161,6 +162,11 @@ class ExperiencePool:
         )
         self.timestamp = None if timestamp is None else timestamp.double().to(device)
         self.episode_id = None if episode_id is None else episode_id.long().to(device)
+        self.rts_chunk_id = None if rts_chunk_id is None else rts_chunk_id.long().to(device)
+        if self.rts_chunk_id is not None:
+            if self.rts_chunk_id.shape != (B, T):
+                raise ValueError(f"rts_chunk_id shape {tuple(self.rts_chunk_id.shape)} != ({B}, {T})")
+            self.sample_valid = self.sample_valid & (self.rts_chunk_id > 0)
         self.context_refresh_anchor = (
             None if context_refresh_anchor is None else context_refresh_anchor.bool().to(device)
         )
@@ -195,6 +201,13 @@ class ExperiencePool:
         ok = same_start & not_ended
         if self.episode_id is not None:
             ok = ok & (self.episode_id[:, 1:] == self.episode_id[:, :-1])
+        if self.rts_chunk_id is not None:
+            ok = (
+                ok
+                & (self.rts_chunk_id[:, 1:] == self.rts_chunk_id[:, :-1])
+                & (self.rts_chunk_id[:, :-1] > 0)
+                & (self.rts_chunk_id[:, 1:] > 0)
+            )
         if self.timestamp is not None:
             dt = self.timestamp[:, 1:] - self.timestamp[:, :-1]
             ok = ok & (dt > 0.0) & (dt <= self.max_dt_gap)
@@ -726,6 +739,11 @@ def build_pool_from_dict(
     trunc = work_d["truncated"][sl] if "truncated" in work_d and torch.is_tensor(work_d["truncated"]) else None
     ts = work_d["timestamp"][sl] if "timestamp" in work_d and torch.is_tensor(work_d["timestamp"]) else None
     ep_id = work_d["episode_id"][sl] if "episode_id" in work_d and torch.is_tensor(work_d["episode_id"]) else None
+    rts_cid = (
+        work_d["rts_chunk_id"][sl]
+        if "rts_chunk_id" in work_d and torch.is_tensor(work_d["rts_chunk_id"])
+        else None
+    )
     ctx_anc = (
         work_d["context_refresh_anchor"][sl]
         if "context_refresh_anchor" in work_d and torch.is_tensor(work_d["context_refresh_anchor"])
@@ -750,6 +768,7 @@ def build_pool_from_dict(
         valid=va,
         timestamp=ts,
         episode_id=ep_id,
+        rts_chunk_id=rts_cid,
         context_refresh_anchor=ctx_anc,
         provenance=prov,
         step_convention=STEP_CONVENTION_PRE,

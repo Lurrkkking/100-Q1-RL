@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -141,6 +142,8 @@ class Q1TrainCfg:
     use_torch_compile: bool = True
     use_collection_cuda_graph: bool = True
     resume_from: str | None = None
+    # Optional fine-tuning reset: loads weights + optimizer moments from checkpoint, resets iter=0 & overrides LR
+    finetune_reset_counters: bool = False
 
 
 class Q1SuperMimicRunner:
@@ -892,12 +895,7 @@ class Q1SuperMimicRunner:
 
             capture_200 = bool(self.cfg.sim_rts.enabled)
             if capture_200:
-                d_pre = self.env.robot.data
-                pre_q = d_pre.joint_pos.clone()
-                pre_dq = d_pre.joint_vel.clone()
-                pre_w = d_pre.root_link_ang_vel_b.clone()
-                pre_a = self.env.get_imu_accel()
-                pre_quat = d_pre.root_link_quat_w.clone()
+                pre_q, pre_dq, pre_w, pre_a, pre_quat = self.env.get_pre_200hz_sensors()
                 pre_replay_slot = int(self.replay_buffer._step)
 
             next_obs, rewards, terminated, truncated, extras = self.env.step(
@@ -1104,8 +1102,28 @@ class Q1SuperMimicRunner:
         self.total_wm_updates = int(counters.get("total_wm_updates", 0))
         self.total_policy_updates = int(counters.get("total_policy_updates", 0))
         self.total_amp_updates = int(counters.get("total_amp_updates", 0))
+        if self.cfg.finetune_reset_counters:
+            self.iteration = 0
+            self.policy_learner.set_actor_lr(float(self.cfg.policy.lr))
+            self.wm_learner.set_lr(float(self.cfg.wm.lr) * float(self.cfg.wm.wm_lr_scale))
         obs = self.env.reset()
         self._seed_histories(obs)
+
+    @staticmethod
+    def _cosine_schedule(start_val: float, end_val: float, progress: float) -> float:
+        p = min(max(float(progress), 0.0), 1.0)
+        return float(end_val + 0.5 * (start_val - end_val) * (1.0 + math.cos(math.pi * p)))
+
+    def _apply_lr_schedules(self, it: int, start_iter: int) -> None:
+        total_span = max(int(self.cfg.max_iterations) - int(start_iter) - 1, 1)
+        prog = float(it - start_iter - 1) / float(total_span)
+        if self.cfg.policy.actor_lr_end is not None:
+            new_actor_lr = self._cosine_schedule(float(self.cfg.policy.lr), float(self.cfg.policy.actor_lr_end), prog)
+            self.policy_learner.set_actor_lr(new_actor_lr)
+        if self.cfg.wm.wm_lr_end_scale is not None:
+            wm_s = float(self.cfg.wm.lr) * float(self.cfg.wm.wm_lr_scale)
+            wm_e = float(self.cfg.wm.lr) * float(self.cfg.wm.wm_lr_end_scale)
+            self.wm_learner.set_lr(self._cosine_schedule(wm_s, wm_e, prog))
 
     def run(self, eval_callback=None) -> dict[str, float]:
         """Execute full training loop with throughput telemetry and periodic evaluation."""
@@ -1116,6 +1134,8 @@ class Q1SuperMimicRunner:
         cfg_dict = asdict(self.cfg)
         if self.env.dr is not None:
             cfg_dict["dr_summary"] = self.env.dr.summary_dict()
+        if self.env.realstyle_dr is not None:
+            cfg_dict["realstyle_dr_summary"] = self.env.realstyle_dr.summary_dict()
         (self.run_dir / "config.json").write_text(json.dumps(cfg_dict, indent=2))
 
         # Warmup collection so ReplayBuffer has >= wm.horizon + 1 valid contiguous trajectories
@@ -1162,6 +1182,7 @@ class Q1SuperMimicRunner:
 
         for it in range(start_iter + 1, self.cfg.max_iterations + 1):
             self.iteration = it
+            self._apply_lr_schedules(it, start_iter)
             step_stats = self.collect_step(add_exploration=True, sync_logs=False)
             win_steps += self.env.num_envs
 
@@ -1215,6 +1236,8 @@ class Q1SuperMimicRunner:
                     "policy_updates_per_s": round(win_pol / dt_win, 2),
                     "peak_vram_mib": round(mem_mib, 1),
                     "expl_std": round(self._current_expl_std(), 4),
+                    "actor_lr": round(self.policy_learner.current_actor_lr, 8),
+                    "wm_lr": round(self.wm_learner.current_lr, 8),
                     "ep_return_mean": round(mean_ep_ret, 3),
                     "ep_len_mean": round(mean_ep_len, 1),
                     "ep_fall_rate": round(fall_rate, 3),
