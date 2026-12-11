@@ -1,0 +1,234 @@
+"""CPU unit tests for Registry-Driven Continual Learning & Zero-Target-Sim Model Selector (Module 2).
+
+Compatible with both `pytest` and stdlib `python -m unittest`.
+Covers:
+  1. Automatic zero-hand-tuning weight allocation across K_load = 0, 1, 2, 3, 5 (with & without nominal anchor),
+     strictly verifying sum == 1.0, sim_total >= 0.45, 1:1 GT/RTS split, active anchor_weight == 0.0,
+     graduated/nominal/sim anchor_weight == 2.0, and exact match to Dec 10 Stage 1 & Stage 2 ratios.
+  2. 3-tier zero-target-sim selection logic:
+     - Tier 1 rejects graduated anchor_mse >= 5e-4, WM H24 degradation > 10%, and knee asymmetry > 0.025 rad.
+     - Tier 2 rejects any failure on RS Old-6 / Old-3 / Unl120 / lat_asym / bwd30 yaw.
+     - Tier 3 picks highest active Holdout WM H24 imagination return with lower `old_anchor_mse` tie-break.
+     - Zero passing candidates strictly returns `ok=False, winner=None` (forbids ONNX export).
+  3. Same-task DAgger merge unpacking/re-merging with strictly disjoint rts_chunk_id / episode_id & zero leakage.
+  4. CPU-mode GPURequiredError guard in `train_and_select_task`.
+"""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import torch
+
+from q1_supermimic.continual.pool import PROVENANCE_REAL_EST, STEP_CONVENTION_PRE
+from q1_supermimic.continual.registry_pipeline import (
+    GPURequiredError,
+    REGISTRY_SCHEMA,
+    compute_sampling_weights,
+    merge_session_dicts,
+    select_winning_candidate,
+    split_merged_pool_to_single_sessions,
+    train_and_select_task,
+)
+
+
+def _mock_registry(*, has_nominal: bool, n_graduated: int, active_task: str = "front_payload") -> dict:
+    buckets = {}
+    if has_nominal:
+        buckets["unloaded"] = {"task_name": "unloaded", "role": "nominal_anchor"}
+    for i in range(n_graduated):
+        name = f"load_{i}"
+        buckets[name] = {
+            "task_name": name,
+            "role": "graduated",
+            "graduated_policy_id": f"m_{i + 1}",
+        }
+    buckets[active_task] = {"task_name": active_task, "role": "active"}
+    return {
+        "schema": REGISTRY_SCHEMA,
+        "work_dir": "/tmp/mock_ws",
+        "round_idx": n_graduated,
+        "base_model": {"policy_id": "m_0", "ckpt_path": "/tmp/m0.pt"},
+        "head_model": {"policy_id": f"m_{n_graduated}", "ckpt_path": f"/tmp/m{n_graduated}.pt"},
+        "policy_lineage": {},
+        "sim_anchors": {},
+        "buckets": buckets,
+    }
+
+
+class TestRegistryContinualPipeline(unittest.TestCase):
+    def test_automatic_weight_allocation_exact_formulas_and_invariants(self) -> None:
+        # Stage 1 equivalent: nominal=True, K_load=0 -> active=0.15, nom=0.10, old6_gt=0.375, old6_rts=0.375
+        w0 = compute_sampling_weights(
+            _mock_registry(has_nominal=True, n_graduated=0, active_task="rear_payload"), "rear_payload"
+        )
+        self.assertAlmostEqual(w0["w_active"], 0.15, places=6)
+        self.assertAlmostEqual(w0["w_nominal_total"], 0.10, places=6)
+        self.assertAlmostEqual(w0["w_old6_gt"], 0.375, places=6)
+        self.assertAlmostEqual(w0["w_old6_rts"], 0.375, places=6)
+        self.assertAlmostEqual(sum(e["weight"] for e in w0["entries"]), 1.0, places=6)
+        self.assertTrue(all(e["anchor_weight"] == 0.0 for e in w0["entries"] if e["kind"] == "active"))
+        self.assertTrue(all(e["anchor_weight"] == 2.0 for e in w0["entries"] if e["kind"] != "active"))
+
+        # Stage 2 equivalent (Dec 10 exact match!): nominal=True, K_load=1 -> 0.33, 0.33, 0.10, 0.12, 0.12
+        w1 = compute_sampling_weights(
+            _mock_registry(has_nominal=True, n_graduated=1, active_task="front_payload"), "front_payload"
+        )
+        self.assertAlmostEqual(w1["w_active"], 0.12, places=6)
+        self.assertAlmostEqual(w1["w_nominal_total"], 0.10, places=6)
+        self.assertAlmostEqual(w1["w_graduated_total"], 0.12, places=6)
+        self.assertAlmostEqual(w1["w_old6_gt"], 0.33, places=6)
+        self.assertAlmostEqual(w1["w_old6_rts"], 0.33, places=6)
+        self.assertAlmostEqual(sum(e["weight"] for e in w1["entries"]), 1.0, places=6)
+
+        # Many graduated buckets (K_load = 0..5) must strictly enforce sim_total >= 0.45 & grad_total <= 0.40
+        for has_nom in (True, False):
+            for k in (0, 1, 2, 3, 5):
+                wk = compute_sampling_weights(_mock_registry(has_nominal=has_nom, n_graduated=k), "front_payload")
+                self.assertAlmostEqual(sum(e["weight"] for e in wk["entries"]), 1.0, places=5)
+                self.assertGreaterEqual(wk["w_sim_total"], 0.45 - 1e-6)
+                self.assertLessEqual(wk["w_graduated_total"], 0.40 + 1e-6)
+                self.assertAlmostEqual(wk["w_old6_gt"], wk["w_old6_rts"], places=6)
+                self.assertGreaterEqual(wk["w_active"], 0.12 - 1e-6)
+
+    def test_three_tier_zero_target_sim_selection_gates_and_tiebreak(self) -> None:
+        grad_tasks = ["rear_payload"]
+        baselines = {"rear_payload": {"lin_vel": 0.20, "pitch_deg_cum_rmse": 2.0}}
+
+        ok_t2 = {
+            "hard_gates": {
+                "old6_fall_le_2pct": True,
+                "old3_fall_le_2pct": True,
+                "unl_120s_fall_eq_0pct": True,
+                "lat_asym_le_3pct": True,
+                "unl_bwd30_abs_yaw_le_0p8": True,
+            }
+        }
+        bad_t2 = {"hard_gates": {**ok_t2["hard_gates"], "unl_bwd30_abs_yaw_le_0p8": False}}
+
+        candidates = [
+            {
+                "tag": "cand_bad_anc",
+                "static_anchor_mse": {"rear_payload": 6.1e-4, "old_anchor_mse": 1.0e-4},
+                "graduated_wm_h24": {"rear_payload": {"lin_vel": 0.20, "pitch_deg_cum_rmse": 2.0}},
+                "active_lr_knee_sym": {"avg_abs_lk_minus_rk_rad": 0.005},
+                "active_holdout_imag": {"img_return_total": 99.0},
+                "tier2_raw": ok_t2,
+            },
+            {
+                "tag": "cand_bad_wm",
+                "static_anchor_mse": {"rear_payload": 2.0e-4, "old_anchor_mse": 1.0e-4},
+                "graduated_wm_h24": {"rear_payload": {"lin_vel": 0.20, "pitch_deg_cum_rmse": 2.30}},
+                "active_lr_knee_sym": {"avg_abs_lk_minus_rk_rad": 0.005},
+                "active_holdout_imag": {"img_return_total": 99.0},
+                "tier2_raw": ok_t2,
+            },
+            {
+                "tag": "cand_bad_knee",
+                "static_anchor_mse": {"rear_payload": 2.0e-4, "old_anchor_mse": 1.0e-4},
+                "graduated_wm_h24": {"rear_payload": {"lin_vel": 0.20, "pitch_deg_cum_rmse": 2.05}},
+                "active_lr_knee_sym": {"avg_abs_lk_minus_rk_rad": 0.031},
+                "active_holdout_imag": {"img_return_total": 99.0},
+                "tier2_raw": ok_t2,
+            },
+            {
+                "tag": "cand_bad_t2",
+                "static_anchor_mse": {"rear_payload": 2.0e-4, "old_anchor_mse": 1.0e-4},
+                "graduated_wm_h24": {"rear_payload": {"lin_vel": 0.20, "pitch_deg_cum_rmse": 2.05}},
+                "active_lr_knee_sym": {"avg_abs_lk_minus_rk_rad": 0.008},
+                "active_holdout_imag": {"img_return_total": 95.0},
+                "tier2_raw": bad_t2,
+            },
+            {
+                "tag": "cand_pass_tie_worse_anc",
+                "static_anchor_mse": {"rear_payload": 3.5e-4, "old_anchor_mse": 2.1e-4},
+                "graduated_wm_h24": {"rear_payload": {"lin_vel": 0.21, "pitch_deg_cum_rmse": 2.10}},
+                "active_lr_knee_sym": {"avg_abs_lk_minus_rk_rad": 0.010},
+                "active_holdout_imag": {"img_return_total": 18.50},
+                "tier2_raw": ok_t2,
+            },
+            {
+                "tag": "cand_pass_winner",
+                "static_anchor_mse": {"rear_payload": 3.2e-4, "old_anchor_mse": 1.2e-4},
+                "graduated_wm_h24": {"rear_payload": {"lin_vel": 0.21, "pitch_deg_cum_rmse": 2.10}},
+                "active_lr_knee_sym": {"avg_abs_lk_minus_rk_rad": 0.010},
+                "active_holdout_imag": {"img_return_total": 18.50},
+                "tier2_raw": ok_t2,
+            },
+        ]
+
+        sel = select_winning_candidate(candidates, graduated_tasks=grad_tasks, graduated_wm_baselines=baselines)
+        self.assertTrue(sel["ok"])
+        self.assertEqual(sel["winner"]["tag"], "cand_pass_winner")
+        self.assertEqual(set(sel["passing_tags"]), {"cand_pass_tie_worse_anc", "cand_pass_winner"})
+
+        # Zero passing candidates MUST fail cleanly and forbid export
+        sel_fail = select_winning_candidate(candidates[:4], graduated_tasks=grad_tasks, graduated_wm_baselines=baselines)
+        self.assertFalse(sel_fail["ok"])
+        self.assertIsNone(sel_fail["winner"])
+
+    def test_merge_and_split_single_sessions_preserves_lengths_and_disjoint_ids(self) -> None:
+        def _make_one(sid: str, T: int) -> dict:
+            s57 = torch.zeros((1, T, 57), dtype=torch.float32)
+            s57[:, :, 3] = 1.0
+            return {
+                "step_convention": STEP_CONVENTION_PRE,
+                "provenance": PROVENANCE_REAL_EST,
+                "vel_method": "RTS_adapt_s15",
+                "condition": "test",
+                "session_ids": [sid],
+                "session_lengths": [T],
+                "session_policy_ids": ["m0"],
+                "state_57": s57,
+                "enc97": torch.zeros((1, T, 97), dtype=torch.float32),
+                "actor72": torch.zeros((1, T, 72), dtype=torch.float32),
+                "action": torch.zeros((1, T, 22), dtype=torch.float32),
+                "prev_action": torch.zeros((1, T, 22), dtype=torch.float32),
+                "command": torch.zeros((1, T, 3), dtype=torch.float32),
+                "starts": torch.zeros((1, T), dtype=torch.long),
+                "terminated": torch.zeros((1, T), dtype=torch.bool),
+                "truncated": torch.tensor([[False] * (T - 1) + [True]]),
+                "valid": torch.ones((1, T), dtype=torch.bool),
+                "sample_valid": torch.ones((1, T), dtype=torch.bool),
+                "conf": torch.ones((1, T), dtype=torch.float32),
+                "timestamp": torch.arange(T, dtype=torch.float64).unsqueeze(0) * 0.02,
+                "est_reinit": torch.zeros((1, T), dtype=torch.bool),
+                "context_refresh_anchor": torch.zeros((1, T), dtype=torch.bool),
+                "est_v_b_rts": torch.zeros((1, T, 3), dtype=torch.float32),
+                "est_contact_prob": torch.ones((1, T, 2), dtype=torch.float32),
+                "est_slip": torch.zeros((1, T, 2), dtype=torch.bool),
+                "stale_obs": torch.zeros((1, T), dtype=torch.bool),
+                "rts_chunk_id": torch.ones((1, T), dtype=torch.long),
+                "episode_id": torch.ones((1, T), dtype=torch.long),
+            }
+
+        merged = merge_session_dicts([_make_one("sA", 40), _make_one("sB", 65)], "test_merge")
+        self.assertEqual(tuple(merged["state_57"].shape), (2, 65, 57))
+        self.assertEqual(int(merged["rts_chunk_id"][0, 0]), 1)
+        self.assertEqual(int(merged["rts_chunk_id"][0, 50]), 0)
+        self.assertEqual(int(merged["rts_chunk_id"][1, 0]), 2)
+
+        unpacked = split_merged_pool_to_single_sessions(merged)
+        self.assertEqual(len(unpacked), 2)
+        self.assertEqual(unpacked[0]["session_ids"], ["sA"])
+        self.assertEqual(tuple(unpacked[0]["state_57"].shape), (1, 40, 57))
+        self.assertEqual(unpacked[1]["session_ids"], ["sB"])
+        self.assertEqual(tuple(unpacked[1]["state_57"].shape), (1, 65, 57))
+
+    def test_train_and_select_gracefully_blocks_without_gpu(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            reg_path = tmp_path / "continual_registry.json"
+            reg = _mock_registry(has_nominal=False, n_graduated=0, active_task="rear_payload")
+            reg["work_dir"] = str(tmp_path)
+            reg_path.write_text(json.dumps(reg), encoding="utf-8")
+            with mock.patch.object(torch.cuda, "is_available", return_value=False):
+                with self.assertRaisesRegex(GPURequiredError, "无卡 CPU 模式"):
+                    train_and_select_task(reg_path, task_name="rear_payload")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
