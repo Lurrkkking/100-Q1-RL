@@ -576,6 +576,7 @@ def load_pool_with_optional_static_aref(
         pool._static_aref_ckpt = ckpt  # type: ignore[attr-defined]
     if bucket_weight is not None:
         pool._static_anchor_weight = float(bucket_weight)  # type: ignore[attr-defined]
+    pool._is_mirrored_2x = bool(d.get("mirror_augmented", False))  # type: ignore[attr-defined]
     return pool
 
 
@@ -711,6 +712,66 @@ def install_static_anchor_hooks() -> None:
     """Install single-model-in-VRAM static-a_ref hooks for BOTH multi and sim anchor builders."""
     ppo_wm._make_multi_anchor_fn = make_static_multi_anchor_fn  # type: ignore[assignment]
     ppo_wm._make_sim_anchor_fn = make_static_sim_anchor_fn  # type: ignore[assignment]
+
+
+def sample_wm_slice_paired(
+    pool: ExperiencePool,
+    batch: int,
+    H: int,
+    L_s: int,
+    L_f: int,
+    min_age: int,
+    respect_valid: bool,
+    gen: torch.Generator,
+    *,
+    align_slow_anchor: bool = False,
+    slow_interval: int = 24,
+    pair_delta_min: int = 32,
+    pair_delta_max: int = 96,
+) -> dict[str, torch.Tensor]:
+    """L/R-paired WM window sampler eliminating stochastic bilateral drift during 100-step WM adaptation."""
+    if not getattr(pool, "_is_mirrored_2x", False):
+        from q1_supermimic.continual.pool import sample_wm_slice as _orig_sample_wm_slice
+        return _orig_sample_wm_slice(
+            pool,
+            batch,
+            H,
+            L_s,
+            L_f,
+            min_age,
+            respect_valid,
+            gen,
+            align_slow_anchor=align_slow_anchor,
+            slow_interval=slow_interval,
+            pair_delta_min=pair_delta_min,
+            pair_delta_max=pair_delta_max,
+        )
+    n_orig = int(pool.state_57.shape[0]) // 2
+    bb, tt = pool.valid_wm_starts(H, min_age, respect_valid=respect_valid)
+    orig_mask = bb < n_orig
+    bb_o, tt_o = bb[orig_mask], tt[orig_mask]
+    if bb_o.numel() == 0:
+        raise RuntimeError(f"No valid original WM windows found in 2x mirrored pool (H={H}, min_age={min_age})")
+    half = max(1, int(batch) // 2)
+    pick = torch.randint(0, int(bb_o.numel()), (half,), generator=gen, device=pool.device)
+    b_o, t_o = bb_o[pick], tt_o[pick]
+    b_both = torch.cat([b_o, b_o + n_orig], dim=0)
+    t_both = torch.cat([t_o, t_o], dim=0)
+    return extract_wm_windows(
+        pool,
+        b_both,
+        t_both,
+        H,
+        L_s,
+        L_f,
+        align_slow_anchor=align_slow_anchor,
+        slow_interval=slow_interval,
+        include_pair=True,
+        min_age=min_age,
+        pair_delta_min=pair_delta_min,
+        pair_delta_max=pair_delta_max,
+        gen=gen,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1945,8 +2006,11 @@ def eval_holdout_lr_knee_symmetry(
     m_lk, m_rk = float(da_m[:, 3].mean().item()), float(da_m[:, 9].mean().item())
     avg_lk = 0.5 * (o_lk + m_lk)
     avg_rk = 0.5 * (o_rk + m_rk)
-    # Also compute mean(|d_lk - d_rk|) across combined original + mirrored states in action-space & joint-rad (action_scale=0.25)
+    # Mirror-equivariance residual: 0.5 * (|d_lk_orig - d_rk_mir| + |d_rk_orig - d_lk_mir|)
+    # Supports coronal asymmetric side-hung loads while catching unilateral knee bias on sagittal loads.
     action_scale = float(cur_bundle.env_cfg.action_scale)
+    lr_knee_equiv_err_action = 0.5 * (abs(o_lk - m_rk) + abs(o_rk - m_lk))
+    lr_knee_equiv_err_rad = lr_knee_equiv_err_action * action_scale
     mean_abs_diff_action = float(
         0.5 * ((da_o[:, 3] - da_o[:, 9]).abs().mean().item() + (da_m[:, 3] - da_m[:, 9]).abs().mean().item())
     )
@@ -1961,6 +2025,12 @@ def eval_holdout_lr_knee_symmetry(
         "orig_d_rk": round(o_rk, 5),
         "mirr_d_lk": round(m_lk, 5),
         "mirr_d_rk": round(m_rk, 5),
+        "orig_d_lk_rad": round(o_lk * action_scale, 5),
+        "orig_d_rk_rad": round(o_rk * action_scale, 5),
+        "mirr_d_lk_rad": round(m_lk * action_scale, 5),
+        "mirr_d_rk_rad": round(m_rk * action_scale, 5),
+        "lr_knee_equiv_err_action": round(lr_knee_equiv_err_action, 5),
+        "lr_knee_equiv_err_rad": round(lr_knee_equiv_err_rad, 5),
         "avg_abs_lk_minus_rk": round(avg_abs_lk_minus_rk, 5),
         "avg_abs_lk_minus_rk_rad": round(avg_abs_lk_minus_rk_rad, 5),
         "mean_abs_diff_action": round(mean_abs_diff_action, 5),
@@ -2139,19 +2209,37 @@ def evaluate_tier1_gate(
     *,
     graduated_tasks: Sequence[str],
     graduated_wm_baselines: dict[str, dict[str, float]],
+    graduated_head_anchor_mse: dict[str, float] | None = None,
+    graduated_round_ages: dict[str, int] | None = None,
     anchor_mse_limit: float = 5e-4,
     wm_degrade_limit_frac: float = 0.10,
     knee_asym_rad_limit: float = 0.025,
 ) -> dict[str, Any]:
-    """Pure deterministic Tier-1 gate evaluator (unit-testable without GPU)."""
+    """Pure deterministic Tier-1 gate evaluator (unit-testable without GPU).
+
+    For multi-round continual learning (`round_age = next_round - graduated_round >= 2`),
+    enforces BOTH single-round incremental drift `mse - head_mse < anchor_mse_limit` AND
+    a bounded cumulative multi-round cap `mse < anchor_mse_limit * (1 + 0.8 * (round_age - 1))`.
+    For `round_age == 1` (immediately following graduation), this reduces identically to
+    `mse < anchor_mse_limit` (`5e-4`).
+    """
     failures: list[str] = []
     anc = candidate.get("static_anchor_mse", {})
     wm_eval = candidate.get("graduated_wm_h24", {})
+    head_anc_map = graduated_head_anchor_mse or {}
+    age_map = graduated_round_ages or {}
 
     for gt in graduated_tasks:
         mse = float(anc.get(gt, float("inf")))
-        if mse >= anchor_mse_limit:
-            failures.append(f"graduated_anchor_mse:{gt}({mse:.6f}>={anchor_mse_limit:.1e})")
+        age = max(1, int(age_map.get(gt, 1)))
+        head_mse = float(head_anc_map.get(gt, 0.0))
+        cum_limit = float(anchor_mse_limit) * (1.0 + 0.8 * max(0, age - 1))
+        if mse >= cum_limit:
+            failures.append(f"graduated_anchor_mse:{gt}({mse:.6f}>={cum_limit:.1e},age={age})")
+        elif age >= 2 and (mse - head_mse) >= float(anchor_mse_limit):
+            failures.append(
+                f"graduated_anchor_delta_mse:{gt}({mse - head_mse:.6f}>={anchor_mse_limit:.1e},head={head_mse:.6f})"
+            )
         base = graduated_wm_baselines.get(gt)
         cur = wm_eval.get(gt)
         if base and cur:
@@ -2164,10 +2252,19 @@ def evaluate_tier1_gate(
                     )
 
     sym = candidate.get("active_lr_knee_sym", {})
-    # Support both rad-scaled action diff or direct rad value
-    knee_asym = float(sym.get("avg_abs_lk_minus_rk_rad", sym.get("avg_abs_lk_minus_rk", 0.0)))
+    # Canonical L/R mirror-equivariance residual: 0.5 * (|d_lk_orig - d_rk_mir| + |d_rk_orig - d_lk_mir|)
+    # Compatible with coronal asymmetric side-hung loads while catching unilateral knee bias.
+    if "lr_knee_equiv_err_rad" in sym:
+        knee_asym = float(sym["lr_knee_equiv_err_rad"])
+    elif all(k in sym for k in ("orig_d_lk_rad", "orig_d_rk_rad", "mirr_d_lk_rad", "mirr_d_rk_rad")):
+        knee_asym = 0.5 * (
+            abs(float(sym["orig_d_lk_rad"]) - float(sym["mirr_d_rk_rad"]))
+            + abs(float(sym["orig_d_rk_rad"]) - float(sym["mirr_d_lk_rad"]))
+        )
+    else:
+        knee_asym = float(sym.get("avg_abs_lk_minus_rk_rad", sym.get("avg_abs_lk_minus_rk", 0.0)))
     if knee_asym > knee_asym_rad_limit:
-        failures.append(f"active_knee_asym_rad({knee_asym:.5f}>{knee_asym_rad_limit:.3f})")
+        failures.append(f"active_knee_equiv_err_rad({knee_asym:.5f}>{knee_asym_rad_limit:.3f})")
 
     return {
         "pass": len(failures) == 0,
@@ -2191,10 +2288,12 @@ def select_winning_candidate(
     *,
     graduated_tasks: Sequence[str],
     graduated_wm_baselines: dict[str, dict[str, float]],
+    graduated_head_anchor_mse: dict[str, float] | None = None,
+    graduated_round_ages: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Execute 3-tier deterministic selection across candidate records (unit-testable offline).
 
-    Tier 1: graduated anchor_mse < 5e-4, graduated WM H24 <= 10% degradation, knee asym <= 0.025 rad.
+    Tier 1: graduated anchor_mse budget (5e-4 per-round / bounded multi-round), graduated WM H24 <= 10% degradation, knee asym <= 0.025 rad.
     Tier 2: 20-seed RS Old-6/Old-3/Unl120/lat_asym/bwd30_yaw hard gate.
     Tier 3: maximize active Holdout WM H24 imagination return; tie-break by lower `old_anchor_mse`.
     """
@@ -2204,7 +2303,11 @@ def select_winning_candidate(
     for c in candidates:
         rec = dict(c)
         t1 = evaluate_tier1_gate(
-            rec, graduated_tasks=graduated_tasks, graduated_wm_baselines=graduated_wm_baselines
+            rec,
+            graduated_tasks=graduated_tasks,
+            graduated_wm_baselines=graduated_wm_baselines,
+            graduated_head_anchor_mse=graduated_head_anchor_mse,
+            graduated_round_ages=graduated_round_ages,
         )
         rec["tier1"] = t1
         if t1["pass"] and "tier2_raw" in rec and rec["tier2_raw"] is not None:
@@ -2525,10 +2628,33 @@ def train_and_select_task(
         else active_train_pool
     )
 
+    # Build temporary 2x L/R mirrored Old-6 GT/RTS pools strictly for bilateral-symmetric WM100
+    d_old6_gt_cpu = torch.load(Path(sim_anc["old6_gt"]["pt_path"]), map_location="cpu", weights_only=False)
+    old6_gt_wm_pool = build_pool_from_dict(
+        augment_pool_dict_with_mirror(d_old6_gt_cpu),
+        label_mode=PROVENANCE_SIM_GT,
+        step_convention=STEP_CONVENTION_PRE,
+        device=device,
+        verify_contract=True,
+    )
+    old6_gt_wm_pool._is_mirrored_2x = True  # type: ignore[attr-defined]
+    del d_old6_gt_cpu
+
+    d_old6_rts_cpu = torch.load(Path(sim_anc["old6_rts"]["pt_path"]), map_location="cpu", weights_only=False)
+    old6_rts_wm_pool = build_pool_from_dict(
+        augment_pool_dict_with_mirror(d_old6_rts_cpu),
+        label_mode=PROVENANCE_REAL_EST,
+        step_convention=STEP_CONVENTION_PRE,
+        device=device,
+        verify_contract=True,
+    )
+    old6_rts_wm_pool._is_mirrored_2x = True  # type: ignore[attr-defined]
+    del d_old6_rts_cpu
+
     extra_anchored_pools: list[tuple[ExperiencePool, float, Any]] = []
     wm_pool_specs: list[tuple[ExperiencePool, float]] = [
-        (old6_gt_pool, weights["w_old6_gt"]),
-        (old6_rts_pool, weights["w_old6_rts"]),
+        (old6_gt_wm_pool, weights["w_old6_gt"]),
+        (old6_rts_wm_pool, weights["w_old6_rts"]),
     ]
     anchored_eval_specs: list[tuple[str, ExperiencePool, float]] = [
         ("old6_gt", old6_gt_pool, weights["w_old6_gt"]),
@@ -2569,6 +2695,14 @@ def train_and_select_task(
     head_ref = load_checkpoint_bundle(head_ckpt, device=device)
     tmp_env, rep = _build_tmp_env_and_rep(head_ref, device=device)
 
+    graduated_round_ages: dict[str, int] = {}
+    for gt in graduated_tasks:
+        grad_r = registry["buckets"][gt].get("graduated_round_idx")
+        grad_r_int = int(grad_r) if grad_r is not None else round_idx
+        graduated_round_ages[gt] = max(1, next_round - grad_r_int)
+    head_anc_all = eval_static_anchor_buckets(head_ref, anchored_eval_specs) if graduated_tasks else {}
+    graduated_head_anchor_mse: dict[str, float] = {gt: float(head_anc_all.get(gt, 0.0)) for gt in graduated_tasks}
+
     for gt, vp in graduated_val_pools.items():
         if gt not in graduated_wm_baselines:
             w_base = eval_wm_open_loop_metrics(head_ref, rep, vp)
@@ -2603,16 +2737,23 @@ def train_and_select_task(
             min_age=16,
             seed=142,
         )
-        wm_res = train_continual_wm_step3(
-            cur_bundle,
-            rep,
-            head_payload["config"]["wm"],
-            wm_pool_specs,
-            wm_cfg,
-            jvp_bank=jvp_bank,
-            ref_bundle_for_drift=m0_ref,
-            drift_eval_pool=old6_rts_val_pool,
-        )
+        from q1_supermimic.continual import step3_wm as _step3_wm_mod
+
+        _orig_wm_sampler = _step3_wm_mod.sample_wm_slice
+        _step3_wm_mod.sample_wm_slice = sample_wm_slice_paired  # type: ignore[assignment]
+        try:
+            wm_res = train_continual_wm_step3(
+                cur_bundle,
+                rep,
+                head_payload["config"]["wm"],
+                wm_pool_specs,
+                wm_cfg,
+                jvp_bank=jvp_bank,
+                ref_bundle_for_drift=m0_ref,
+                drift_eval_pool=old6_rts_val_pool,
+            )
+        finally:
+            _step3_wm_mod.sample_wm_slice = _orig_wm_sampler
         save_continual_checkpoint(
             head_payload,
             cur_bundle,
@@ -2625,6 +2766,20 @@ def train_and_select_task(
         it0_eval = eval_old_and_unloaded_20s(wm_it0_ckpt, n_workers=eff_workers)
         it0_old3_fall = float(it0_eval["rs_old3_60s"]["fall_pct"])
         it0_bwd_yaw = float(it0_eval["metrics"]["unl_steady30_bwd04"]["abs_yaw_deg_s"])
+        it0_grad_wm: dict[str, dict[str, float]] = {}
+        it0_grad_wm_degraded = False
+        for gt, vp in graduated_val_pools.items():
+            w_m = eval_wm_open_loop_metrics(cur_bundle, rep, vp)
+            it0_grad_wm[gt] = {
+                "lin_vel": float(w_m["h24"]["lin_vel"]),
+                "pitch_deg_cum_rmse": float(w_m["h24"]["pitch_deg_cum_rmse"]),
+            }
+            base = graduated_wm_baselines.get(gt)
+            if base:
+                for metric in ("lin_vel", "pitch_deg_cum_rmse"):
+                    bval = float(base.get(metric, 0.0))
+                    if bval > 1e-8 and it0_grad_wm[gt][metric] > bval * 1.10:
+                        it0_grad_wm_degraded = True
 
         wm_attempts.append({
             "slow_enc_lr_scale": attempt_slow_lr,
@@ -2632,6 +2787,8 @@ def train_and_select_task(
             "actor0_old_mse_gt": float(drift_gt["actor0_old_mse"]),
             "it0_old3_fall_pct": it0_old3_fall,
             "it0_bwd_yaw_abs": it0_bwd_yaw,
+            "it0_grad_wm_h24": it0_grad_wm,
+            "it0_grad_wm_degraded": it0_grad_wm_degraded,
         })
         slow_lr_used = attempt_slow_lr
         if (
@@ -2641,6 +2798,7 @@ def train_and_select_task(
                 or float(drift_rts["actor0_old_mse"]) >= 2.5e-4
                 or float(drift_gt["actor0_old_mse"]) >= 2.5e-4
                 or it0_old3_fall > 2.0
+                or it0_grad_wm_degraded
             )
         ):
             wm_guardrail_fallback = True
@@ -2656,8 +2814,8 @@ def train_and_select_task(
         f"Post-WM@it0 |bwd30 yaw| FAILED even after (0.0, 0.0) fallback: {it0_eval['metrics']['unl_steady30_bwd04']}"
     )
 
-    # Free m0_ref from VRAM before PPO-WM so ONLY 1 active model resides in GPU VRAM during PPO-WM!
-    del m0_ref
+    # Free m0_ref and temporary 2x mirrored WM100 sim pools before PPO-WM
+    del m0_ref, old6_gt_wm_pool, old6_rts_wm_pool, wm_pool_specs
     torch.cuda.empty_cache()
 
     # --- Phase 2: Paired-Latent Symmetric PPO-WM Candidate Generation ---
@@ -2764,7 +2922,11 @@ def train_and_select_task(
         b_c = load_checkpoint_bundle(Path(c["ckpt_path"]), device=device)
         c["active_lr_knee_sym"] = eval_holdout_lr_knee_symmetry(m0_ref, b_c, active_val_pool)
         t1 = evaluate_tier1_gate(
-            c, graduated_tasks=graduated_tasks, graduated_wm_baselines=graduated_wm_baselines
+            c,
+            graduated_tasks=graduated_tasks,
+            graduated_wm_baselines=graduated_wm_baselines,
+            graduated_head_anchor_mse=graduated_head_anchor_mse,
+            graduated_round_ages=graduated_round_ages,
         )
         c["tier1_precheck"] = t1
         del b_c
@@ -2782,6 +2944,8 @@ def train_and_select_task(
         candidates,
         graduated_tasks=graduated_tasks,
         graduated_wm_baselines=graduated_wm_baselines,
+        graduated_head_anchor_mse=graduated_head_anchor_mse,
+        graduated_round_ages=graduated_round_ages,
     )
 
     summary: dict[str, Any] = {

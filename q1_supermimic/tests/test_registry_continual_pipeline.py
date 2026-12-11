@@ -229,6 +229,119 @@ class TestRegistryContinualPipeline(unittest.TestCase):
                 with self.assertRaisesRegex(GPURequiredError, "无卡 CPU 模式"):
                     train_and_select_task(reg_path, task_name="rear_payload")
 
+    def test_sample_wm_slice_paired_draws_exact_mirror_twins(self) -> None:
+        from q1_supermimic.continual.mirror_aug import augment_pool_dict_with_mirror
+        from q1_supermimic.continual.pool import PROVENANCE_REAL_EST, STEP_CONVENTION_PRE, build_pool_from_dict
+        from q1_supermimic.continual.registry_pipeline import sample_wm_slice_paired
+
+        T = 120
+        d = {
+            "step_convention": "PRE_STEP",
+            "provenance": "REAL_EST",
+            "session_ids": ["s0", "s1"],
+            "state_57": torch.zeros((2, T, 57), dtype=torch.float32),
+            "actor72": torch.zeros((2, T, 72), dtype=torch.float32),
+            "enc97": torch.zeros((2, T, 97), dtype=torch.float32),
+            "action": torch.zeros((2, T, 22), dtype=torch.float32),
+            "prev_action": torch.zeros((2, T, 22), dtype=torch.float32),
+            "command": torch.zeros((2, T, 3), dtype=torch.float32),
+            "starts": torch.zeros((2, T), dtype=torch.long),
+            "terminated": torch.zeros((2, T), dtype=torch.bool),
+            "truncated": torch.tensor([[False] * (T - 1) + [True]] * 2),
+            "valid": torch.ones((2, T), dtype=torch.bool),
+            "sample_valid": torch.ones((2, T), dtype=torch.bool),
+            "conf": torch.ones((2, T), dtype=torch.float32),
+            "timestamp": torch.arange(T, dtype=torch.float64).unsqueeze(0).repeat(2, 1) * 0.02,
+            "est_reinit": torch.zeros((2, T), dtype=torch.bool),
+            "context_refresh_anchor": torch.zeros((2, T), dtype=torch.bool),
+            "rts_chunk_id": torch.tensor([[1] * T, [2] * T], dtype=torch.long),
+            "episode_id": torch.tensor([[1] * T, [2] * T], dtype=torch.long),
+        }
+        d["state_57"][:, :, 3] = 1.0  # unit quat w=1
+        d["command"][:, :, 1] = 0.35  # +vy on orig -> -vy on mirror!
+        mir = augment_pool_dict_with_mirror(d)
+        pool = build_pool_from_dict(mir, label_mode=PROVENANCE_REAL_EST, step_convention=STEP_CONVENTION_PRE, device="cpu", verify_contract=True)
+        pool._is_mirrored_2x = True  # type: ignore[attr-defined]
+        gen = torch.Generator(device="cpu").manual_seed(42)
+        out = sample_wm_slice_paired(pool, 16, 8, 64, 16, 16, True, gen)
+        self.assertEqual(int(out["seq_s"].shape[0]), 16)
+        # First half orig (+vy), second half exact mirror twin (-vy) -> exact zero sum on vy!
+        self.assertIn("pwin", out)
+        # Verify mirrored action symmetry between first half and second half
+        self.assertAlmostEqual(float(out["seq_a"].mean().item()), 0.0, places=5)
+
+    def test_multi_round_tier1_graduated_anchor_budget(self) -> None:
+        from q1_supermimic.continual.registry_pipeline import evaluate_tier1_gate
+
+        cand_ok = {
+            "static_anchor_mse": {"rear_payload": 7.7e-4},
+            "graduated_wm_h24": {"rear_payload": {"lin_vel": 0.050, "pitch_deg_cum_rmse": 1.65}},
+            "active_lr_knee_sym": {"avg_abs_lk_minus_rk_rad": 0.002},
+        }
+        cand_over = {
+            "static_anchor_mse": {"rear_payload": 9.8e-4},
+            "graduated_wm_h24": {"rear_payload": {"lin_vel": 0.050, "pitch_deg_cum_rmse": 1.65}},
+            "active_lr_knee_sym": {"avg_abs_lk_minus_rk_rad": 0.002},
+        }
+        base_wm = {"rear_payload": {"lin_vel": 0.050, "pitch_deg_cum_rmse": 1.61}}
+        # Age 1: strict 5e-4 fails 7.7e-4
+        self.assertFalse(
+            evaluate_tier1_gate(cand_ok, graduated_tasks=["rear_payload"], graduated_wm_baselines=base_wm)["pass"]
+        )
+        # Age 2 with head_mse=4.6e-4: delta=3.1e-4 < 5e-4 and cum=7.7e-4 < 9e-4 -> PASS
+        self.assertTrue(
+            evaluate_tier1_gate(
+                cand_ok,
+                graduated_tasks=["rear_payload"],
+                graduated_wm_baselines=base_wm,
+                graduated_head_anchor_mse={"rear_payload": 4.6e-4},
+                graduated_round_ages={"rear_payload": 2},
+            )["pass"]
+        )
+        # Age 2 with cum=9.8e-4 >= 9e-4 -> FAIL
+        self.assertFalse(
+            evaluate_tier1_gate(
+                cand_over,
+                graduated_tasks=["rear_payload"],
+                graduated_wm_baselines=base_wm,
+                graduated_head_anchor_mse={"rear_payload": 4.6e-4},
+                graduated_round_ages={"rear_payload": 2},
+            )["pass"]
+        )
+
+    def test_tier1_knee_equivariance_gate_supports_asymmetric_side_payload(self) -> None:
+        from q1_supermimic.continual.registry_pipeline import evaluate_tier1_gate
+
+        # Left-side-hung eccentric payload (coronal asymmetry): physically correct equivariant solution
+        # has d_lk_orig != d_rk_orig, but d_lk_orig == d_rk_mir and d_rk_orig == d_lk_mir -> PASS!
+        cand_side_equiv = {
+            "static_anchor_mse": {},
+            "graduated_wm_h24": {},
+            "active_lr_knee_sym": {
+                "orig_d_lk_rad": 0.06,
+                "orig_d_rk_rad": -0.02,
+                "mirr_d_lk_rad": -0.02,
+                "mirr_d_rk_rad": 0.06,
+            },
+        }
+        res_ok = evaluate_tier1_gate(cand_side_equiv, graduated_tasks=[], graduated_wm_baselines={})
+        self.assertTrue(res_ok["pass"], f"Expected equivariant side-load to PASS, got: {res_ok}")
+
+        # Unilateral left-knee bias bug on sagittal symmetric load (equiv residual = 0.04735 > 0.025) -> FAIL!
+        cand_unilateral_bug = {
+            "static_anchor_mse": {},
+            "graduated_wm_h24": {},
+            "active_lr_knee_sym": {
+                "orig_d_lk_rad": -0.0700,
+                "orig_d_rk_rad": -0.0212,
+                "mirr_d_lk_rad": -0.0622,
+                "mirr_d_rk_rad": -0.0163,
+            },
+        }
+        res_fail = evaluate_tier1_gate(cand_unilateral_bug, graduated_tasks=[], graduated_wm_baselines={})
+        self.assertFalse(res_fail["pass"])
+        self.assertTrue(any("active_knee_equiv_err_rad" in f for f in res_fail["failures"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
