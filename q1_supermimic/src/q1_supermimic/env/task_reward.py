@@ -9,11 +9,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-from mjlab.utils.forward_kinematics import ForwardKinematics
-from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, yaw_quat
 from supermimic.utils.gencoord_helpers import decompose_rep_state
 
-from q1_supermimic.assets.q1_asset import Q1_FOOT_SOLE_Z_OFFSET
+from q1_supermimic.continual.pure_fk_math import (
+    Q1_FOOT_SOLE_Z_OFFSET,
+    PureForwardKinematics as ForwardKinematics,
+    quat_apply,
+    quat_apply_inverse,
+    yaw_quat,
+)
 
 # Exact Q1 left-to-right foot lateral spacing d0 [m] when all 22 joints are at 0.0 rad
 # (verified identically via both URDF Q1LegKinematics and MuJoCo MjSpec FK:

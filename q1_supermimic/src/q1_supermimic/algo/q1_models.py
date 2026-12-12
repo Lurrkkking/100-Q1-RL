@@ -13,7 +13,7 @@ import torch.nn as nn
 from supermimic.models import _CudaGraphNormalization, build_mlp
 from tensordict import TensorDict
 
-from q1_supermimic.assets.q1_asset import Q1_ACTION_BOUND
+from q1_supermimic.continual.pure_fk_math import Q1_ACTION_BOUND
 
 
 class Q1TaskActor(nn.Module):

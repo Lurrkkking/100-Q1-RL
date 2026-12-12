@@ -9,9 +9,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import mujoco
-from mjlab.actuator import BuiltinPositionActuatorCfg, IdealPdActuatorCfg
-from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
-from mjlab.utils.spec_config import CollisionCfg
+# Lazy-imported inside get_q1_entity_cfg() so non-mjlab training/export never loads mujoco_warp
 
 Q1_URDF_PATH = Path(
     "/root/autodl-tmp/Humanoid-Goalkeeper-finetune/legged_gym/resources/robots/q1/q1_box_footcoll.urdf"
@@ -208,7 +206,10 @@ def build_q1_mjspec(
 def get_q1_entity_cfg(
     use_ideal_pd: bool = True,
     include_visuals: bool = False,
-) -> EntityCfg:
+):
+    from mjlab.actuator import BuiltinPositionActuatorCfg, IdealPdActuatorCfg
+    from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
+    from mjlab.utils.spec_config import CollisionCfg
     """Create verified Q1 22-DoF EntityCfg with original PD, armature, limits, and cross-leg collision."""
     actuator_cls = IdealPdActuatorCfg if use_ideal_pd else BuiltinPositionActuatorCfg
     actuators = (

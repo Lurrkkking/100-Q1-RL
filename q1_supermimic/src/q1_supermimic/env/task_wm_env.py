@@ -9,13 +9,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-from mjlab.utils.forward_kinematics import ForwardKinematics
 from supermimic.models import Dynamics
 from supermimic.replay_buffer import ReplayBuffer
 from supermimic.representations import GenCoordRepresentation
 from tensordict import TensorDict
 
 from q1_supermimic.amp.amp_features import extract_q1_amp_features
+from q1_supermimic.continual.pure_fk_math import PureForwardKinematics as ForwardKinematics
 from q1_supermimic.env.task_reward import (
     Q1TaskRewardCfg,
     compute_phase_clock,

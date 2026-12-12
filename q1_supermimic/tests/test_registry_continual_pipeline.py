@@ -342,6 +342,116 @@ class TestRegistryContinualPipeline(unittest.TestCase):
         self.assertFalse(res_fail["pass"])
         self.assertTrue(any("active_knee_equiv_err_rad" in f for f in res_fail["failures"]))
 
+    def test_task_free_70_15_15_weights_and_composite_scoring(self) -> None:
+        from q1_supermimic.continual.registry_pipeline import compute_task_free_composite_scores, evaluate_tier1_gate
+
+        # Round 1 (K_hist == 0, with nominal_anchor): 85% base (37.5/37.5/10, Anchor=2) + 15% batch_001 (Anchor=0)
+        reg1 = _mock_registry(has_nominal=True, n_graduated=0, active_task="batch_001")
+        reg1["mode"] = "task_free"
+        w1 = compute_sampling_weights(reg1, "batch_001")
+        self.assertEqual(w1["mode"], "task_free")
+        self.assertAlmostEqual(w1["w_base_anchor_total"], 0.85, places=6)
+        self.assertAlmostEqual(w1["w_old6_gt"], 0.375, places=6)
+        self.assertAlmostEqual(w1["w_old6_rts"], 0.375, places=6)
+        self.assertAlmostEqual(w1["w_nominal_total"], 0.10, places=6)
+        self.assertAlmostEqual(w1["w_active"], 0.15, places=6)
+        self.assertAlmostEqual(sum(e["weight"] for e in w1["entries"]), 1.0, places=6)
+
+        # Round 3 (K_hist == 2, with nominal_anchor): 70% base (30/30/10, Anchor=2) + 15% hist (7.5/7.5, Anchor=0) + 15% new (Anchor=0)
+        reg3 = _mock_registry(has_nominal=True, n_graduated=2, active_task="batch_003")
+        reg3["mode"] = "task_free"
+        w3 = compute_sampling_weights(reg3, "batch_003")
+        self.assertAlmostEqual(w3["w_base_anchor_total"], 0.70, places=6)
+        self.assertAlmostEqual(w3["w_old6_gt"], 0.30, places=6)
+        self.assertAlmostEqual(w3["w_old6_rts"], 0.30, places=6)
+        self.assertAlmostEqual(w3["w_nominal_total"], 0.10, places=6)
+        self.assertAlmostEqual(w3["w_history_unanchored_total"], 0.15, places=6)
+        self.assertAlmostEqual(w3["w_active"], 0.15, places=6)
+        self.assertAlmostEqual(sum(e["weight"] for e in w3["entries"]), 1.0, places=6)
+        hist_entries = [e for e in w3["entries"] if e["kind"] == "history_unanchored"]
+        self.assertEqual(len(hist_entries), 2)
+        for he in hist_entries:
+            self.assertAlmostEqual(he["weight"], 0.075, places=6)
+            self.assertEqual(he["anchor_weight"], 0.0)
+
+        # Task-Free composite scoring: 0.65 * Z_new + 0.35 * mean(Z_hist)
+        ok_t2 = {
+            "hard_gates": {
+                "old6_fall_le_2pct": True,
+                "old3_fall_le_2pct": True,
+                "unl_120s_fall_eq_0pct": True,
+                "lat_asym_le_3pct": True,
+                "unl_bwd30_abs_yaw_le_0p8": True,
+            }
+        }
+        cands = [
+            {
+                "tag": "cand_good_both",
+                "static_anchor_mse": {"old_anchor_mse": 1.95e-3, "old6_gt": 1.95e-3, "old6_rts": 1.95e-3},
+                "head_step_anchor_mse": {"old_anchor_mse": 3.8e-4, "old6_gt": 3.8e-4, "old6_rts": 3.8e-4},
+                "graduated_wm_h24": {"batch_001": {"lin_vel": 0.045, "pitch_deg_cum_rmse": 1.30}},
+                "active_lr_knee_sym": {"lr_knee_equiv_err_rad": 0.005},
+                "active_holdout_imag": {"img_return_total": 19.2},
+                "hist_holdout_imag": {"batch_001": {"img_return_total": 18.8}},
+                "tier2_raw": ok_t2,
+            },
+            {
+                "tag": "cand_bad_hist",
+                "static_anchor_mse": {"old_anchor_mse": 1.95e-3, "old6_gt": 1.95e-3, "old6_rts": 1.95e-3},
+                "head_step_anchor_mse": {"old_anchor_mse": 3.9e-4, "old6_gt": 3.9e-4, "old6_rts": 3.9e-4},
+                "graduated_wm_h24": {"batch_001": {"lin_vel": 0.045, "pitch_deg_cum_rmse": 1.30}},
+                "active_lr_knee_sym": {"lr_knee_equiv_err_rad": 0.005},
+                "active_holdout_imag": {"img_return_total": 19.3},
+                "hist_holdout_imag": {"batch_001": {"img_return_total": 14.0}},
+                "tier2_raw": ok_t2,
+            },
+            {
+                "tag": "cand_bad_base_anc",
+                "static_anchor_mse": {"old_anchor_mse": 2.2e-3, "old6_gt": 2.2e-3, "old6_rts": 2.2e-3},
+                "head_step_anchor_mse": {"old_anchor_mse": 6.2e-4, "old6_gt": 6.2e-4, "old6_rts": 6.2e-4},
+                "graduated_wm_h24": {"batch_001": {"lin_vel": 0.045, "pitch_deg_cum_rmse": 1.30}},
+                "active_lr_knee_sym": {"lr_knee_equiv_err_rad": 0.005},
+                "active_holdout_imag": {"img_return_total": 25.0},
+                "hist_holdout_imag": {"batch_001": {"img_return_total": 25.0}},
+                "tier2_raw": ok_t2,
+            },
+        ]
+        sel = select_winning_candidate(
+            cands,
+            graduated_tasks=["batch_001"],
+            graduated_wm_baselines={"batch_001": {"lin_vel": 0.045, "pitch_deg_cum_rmse": 1.30}},
+            task_free_mode=True,
+            base_anchor_names=["old6_gt", "old6_rts"],
+            round_idx_target=2,
+        )
+        self.assertTrue(sel["ok"])
+        self.assertEqual(sel["winner"]["tag"], "cand_good_both")
+        self.assertNotIn("cand_bad_base_anc", sel["passing_tags"])
+        scores = compute_task_free_composite_scores(cands[:2])
+        self.assertGreater(scores["cand_good_both"]["composite_z"], scores["cand_bad_hist"]["composite_z"])
+
+        # Round 1 cold-start from M_0 allows natural ~1.4e-3 M_0 drift while blocking runaway >= 2.5e-3
+        r1_ok = {
+            "static_anchor_mse": {"old_anchor_mse": 1.45e-3},
+            "graduated_wm_h24": {},
+            "active_lr_knee_sym": {"lr_knee_equiv_err_rad": 0.002},
+        }
+        r1_bad = {
+            "static_anchor_mse": {"old_anchor_mse": 2.8e-3},
+            "graduated_wm_h24": {},
+            "active_lr_knee_sym": {"lr_knee_equiv_err_rad": 0.002},
+        }
+        self.assertTrue(
+            evaluate_tier1_gate(
+                r1_ok, graduated_tasks=[], graduated_wm_baselines={}, task_free_mode=True, round_idx_target=1
+            )["pass"]
+        )
+        self.assertFalse(
+            evaluate_tier1_gate(
+                r1_bad, graduated_tasks=[], graduated_wm_baselines={}, task_free_mode=True, round_idx_target=1
+            )["pass"]
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

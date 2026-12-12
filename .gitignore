@@ -20,3 +20,7 @@ env_runtime/datasets/q1_amp/candidates/
 .DS_Store
 *.swp
 *.swo
+
+# Compiled C extensions and local caches
+*.so
+.cache/

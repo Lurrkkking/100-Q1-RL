@@ -15,9 +15,14 @@ Exact 78-D schema matching ``convert_q1_gmr_pkl_to_amp.py`` and Q1 AMP reference
 from __future__ import annotations
 
 import torch
-from mjlab.utils.forward_kinematics import ForwardKinematics
-from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, yaw_quat
 from supermimic.utils.gencoord_helpers import compute_gencoord_state, decompose_rep_state
+
+from q1_supermimic.continual.pure_fk_math import (
+    PureForwardKinematics as ForwardKinematics,
+    quat_apply,
+    quat_apply_inverse,
+    yaw_quat,
+)
 
 from q1_supermimic.env.task_reward import compute_q1_fk_bodies
 
