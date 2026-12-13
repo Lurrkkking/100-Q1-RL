@@ -2,11 +2,16 @@
 
 Strictly task-free and load-agnostic:
   - Uses ONLY fixed base-pool whitening statistics (`Old-6 + nominal_anchor`) to normalize
-    `(z_slow [16D], c_cmd [3D])` into a balanced 19D joint coverage space:
-        D^2(i, j) = mean((z_tilde_i - z_tilde_j)^2) + 0.5 * mean((c_tilde_i - c_tilde_j)^2)
+    `(z_slow [16D], c_cmd [3D])` into a balanced 19D joint coverage space with orthogonal
+    command-axis anti-dilution protection:
+        D^2(i, j) = mean((z_tilde_i - z_tilde_j)^2)
+                    + 0.25 * mean((c_tilde_i - c_tilde_j)^2)
+                    + 0.75 * max_axis((c_tilde_i - c_tilde_j)^2)
   - Self-calibrates distance scale `(q50, q95, sigma_self)` directly from the current new batch's
     cross-trajectory (or >= 100-tick separated) k-NN (k=16) distance distribution, floored by the
     base unloaded pool's cross-trajectory quantiles `(sigma_base_50, sigma_base_95)`.
+  - Enforces exact bilateral twin-pair symmetry on `(orig, mir)` pairs (`d_pair = 0.5*(d_orig + d_mir)`,
+    `v_pair = 0.5*(v_orig + v_mir)`) so left/right twins receive bit-identical `v_i`, `p_overlap_i`, and `w_i`.
   - Computes continuous sample-level overlap probability & soft anchor weight:
         p_overlap_i = exp(-0.5 * (max(0, d_i - q50) / sigma_self)^2)
         w_i = 2.0 * (1.0 - p_overlap_i)
@@ -24,6 +29,10 @@ from typing import Any
 
 import torch
 
+ORTH_CMD_METRIC_VERSION = "orth_cmd_max_v2"
+DEFAULT_CMD_MEAN_WEIGHT = 0.25
+DEFAULT_CMD_MAX_WEIGHT = 0.75
+
 
 @dataclass
 class BaseWhiteningStats:
@@ -35,6 +44,7 @@ class BaseWhiteningStats:
     c_std: torch.Tensor   # [3]
     sigma_base_50: float
     sigma_base_95: float
+    metric_version: str = ORTH_CMD_METRIC_VERSION
 
     def to(self, device: str | torch.device) -> "BaseWhiteningStats":
         return BaseWhiteningStats(
@@ -44,10 +54,12 @@ class BaseWhiteningStats:
             c_std=self.c_std.to(device=device, dtype=torch.float32),
             sigma_base_50=float(self.sigma_base_50),
             sigma_base_95=float(self.sigma_base_95),
+            metric_version=str(self.metric_version),
         )
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "metric_version": str(self.metric_version),
             "z_mean": [float(x) for x in self.z_mean.detach().cpu().tolist()],
             "z_std": [float(x) for x in self.z_std.detach().cpu().tolist()],
             "c_mean": [float(x) for x in self.c_mean.detach().cpu().tolist()],
@@ -65,7 +77,29 @@ class BaseWhiteningStats:
             c_std=torch.tensor(d["c_std"], dtype=torch.float32, device=device).clamp_min(1e-4),
             sigma_base_50=float(d["sigma_base_50"]),
             sigma_base_95=float(d["sigma_base_95"]),
+            metric_version=str(d.get("metric_version", "legacy_l2_v1")),
         )
+
+
+def normalize_joint_features(
+    z_slow: torch.Tensor,
+    c_cmd: torch.Tensor,
+    stats: BaseWhiteningStats,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Map `(z_slow [N, D_z], c_cmd [N, D_c])` -> `(z_scaled [N, D_z], c_tilde [N, D_c])` such that:
+      - `||z_scaled_i - z_scaled_j||_2^2 == mean((z_tilde_i - z_tilde_j)^2)`
+      - `c_tilde = (c_cmd - c_mean) / c_std`
+    """
+    dev = z_slow.device
+    z_m = stats.z_mean.to(dev, dtype=torch.float32)
+    z_s = stats.z_std.to(dev, dtype=torch.float32).clamp_min(1e-4)
+    c_m = stats.c_mean.to(dev, dtype=torch.float32)
+    c_s = stats.c_std.to(dev, dtype=torch.float32).clamp_min(1e-4)
+
+    dz = int(z_slow.shape[-1])
+    z_scaled = ((z_slow.float() - z_m) / z_s) * (1.0 / math.sqrt(max(dz, 1)))
+    c_tilde = (c_cmd.float() - c_m) / c_s
+    return z_scaled, c_tilde
 
 
 def encode_joint_features(
@@ -75,32 +109,107 @@ def encode_joint_features(
     *,
     cmd_weight: float = 0.5,
 ) -> torch.Tensor:
-    """Map `(z_slow [N, D_z], c_cmd [N, D_c])` -> scaled joint vector `f` such that
-    `||f_i - f_j||_2^2 == mean((z_tilde_i - z_tilde_j)^2) + cmd_weight * mean((c_tilde_i - c_tilde_j)^2)`.
-    """
-    dev = z_slow.device
-    z_m = stats.z_mean.to(dev, dtype=torch.float32)
-    z_s = stats.z_std.to(dev, dtype=torch.float32).clamp_min(1e-4)
-    c_m = stats.c_mean.to(dev, dtype=torch.float32)
-    c_s = stats.c_std.to(dev, dtype=torch.float32).clamp_min(1e-4)
-
-    dz = int(z_slow.shape[-1])
-    dc = int(c_cmd.shape[-1])
-    zt = (z_slow.float() - z_m) / z_s
-    ct = (c_cmd.float() - c_m) / c_s
+    """Legacy concatenated Euclidean joint vector (retained for backward-compatible callers)."""
+    z_scaled, c_tilde = normalize_joint_features(z_slow, c_cmd, stats)
+    dc = int(c_tilde.shape[-1])
     return torch.cat(
         [
-            zt * (1.0 / math.sqrt(max(dz, 1))),
-            ct * math.sqrt(float(cmd_weight) / max(dc, 1)),
+            z_scaled,
+            c_tilde * math.sqrt(float(cmd_weight) / max(dc, 1)),
         ],
         dim=-1,
     )
 
 
+def build_mir2x_pair_partner(
+    bb: torch.Tensor,
+    tt: torch.Tensor,
+    n_orig_trajs: int,
+) -> torch.Tensor:
+    """Return twin-partner index `partner[i]` for every valid start `(bb[i], tt[i])` in a 2x mirrored pool.
+
+    For `b < n_orig_trajs`, partner is `(b + n_orig_trajs, t)`; for `b >= n_orig_trajs`, partner is
+    `(b - n_orig_trajs, t)`. If a start has no partner present in `(bb, tt)`, `partner[i] = i`.
+    """
+    n = int(bb.numel())
+    dev = bb.device
+    if n == 0 or int(n_orig_trajs) <= 0:
+        return torch.arange(n, dtype=torch.long, device=dev)
+    n_orig = int(n_orig_trajs)
+    t_stride = int(tt.max().item()) + 2
+    bb_l = bb.long()
+    tt_l = tt.long()
+    keys = bb_l * t_stride + tt_l
+    partner_b = torch.where(bb_l < n_orig, bb_l + n_orig, bb_l - n_orig)
+    partner_keys = partner_b * t_stride + tt_l
+    order = torch.argsort(keys)
+    sorted_keys = keys[order]
+    pos = torch.searchsorted(sorted_keys, partner_keys).clamp(0, n - 1)
+    matched = sorted_keys[pos] == partner_keys
+    self_idx = torch.arange(n, dtype=torch.long, device=dev)
+    return torch.where(matched, order[pos], self_idx)
+
+
+def _select_ref_indices(
+    n: int,
+    max_ref: int,
+    device: torch.device,
+    pair_partner: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Uniformly subsample up to `max_ref` indices, preserving exact `(orig, mir)` twin pairs when provided."""
+    if n <= max_ref:
+        return torch.arange(n, dtype=torch.long, device=device)
+    if pair_partner is not None and int(pair_partner.numel()) == n:
+        p = pair_partner.to(device=device, dtype=torch.long)
+        idx_all = torch.arange(n, dtype=torch.long, device=device)
+        # Canonical half: `i < p[i]` for true twin pairs, plus unpaired self-entries `i == p[i]`
+        pair_orig = idx_all[idx_all < p]
+        if int(pair_orig.numel()) > 0:
+            half_lim = max(1, int(max_ref) // 2)
+            if int(pair_orig.numel()) > half_lim:
+                step = max(1, int(pair_orig.numel()) // half_lim)
+                pair_orig = pair_orig[::step][:half_lim]
+            return torch.cat([pair_orig, p[pair_orig]], dim=0)
+    step = max(1, n // max_ref)
+    return torch.arange(0, n, step, device=device, dtype=torch.long)[:max_ref]
+
+
+def _chunked_joint_dist2(
+    zq: torch.Tensor,
+    cq: torch.Tensor | None,
+    zr: torch.Tensor,
+    cr: torch.Tensor | None,
+    *,
+    cmd_mean_weight: float = DEFAULT_CMD_MEAN_WEIGHT,
+    cmd_max_weight: float = DEFAULT_CMD_MAX_WEIGHT,
+) -> torch.Tensor:
+    """Compute orthogonal-command-protected squared joint distance matrix `[C, M]`:
+        D^2(i, j) = mean((z_tilde_i - z_tilde_j)^2)
+                    + cmd_mean_weight * mean((c_tilde_i - c_tilde_j)^2)
+                    + cmd_max_weight * max_axis((c_tilde_i - c_tilde_j)^2)
+    """
+    dz2 = torch.cdist(zq, zr, p=2).pow(2)
+    if cq is None or cr is None:
+        return dz2.clamp_min(0.0)
+    dc = int(cq.shape[-1])
+    if dc <= 0:
+        return dz2.clamp_min(0.0)
+    dc2_sum = torch.zeros_like(dz2)
+    dc2_max = torch.zeros_like(dz2)
+    for ax in range(dc):
+        diff2 = (cq[:, ax : ax + 1] - cr[:, ax : ax + 1].T).pow(2)
+        dc2_sum = dc2_sum + diff2
+        dc2_max = torch.maximum(dc2_max, diff2)
+    dc2_mean = dc2_sum / float(dc)
+    return (dz2 + float(cmd_mean_weight) * dc2_mean + float(cmd_max_weight) * dc2_max).clamp_min(0.0)
+
+
 @torch.no_grad()
 def _chunked_knn_mean_dist(
-    query: torch.Tensor,
-    ref: torch.Tensor,
+    z_query: torch.Tensor,
+    c_query: torch.Tensor | None,
+    z_ref: torch.Tensor,
+    c_ref: torch.Tensor | None,
     *,
     k: int = 16,
     q_traj_ids: torch.Tensor | None = None,
@@ -108,13 +217,15 @@ def _chunked_knn_mean_dist(
     q_time_ids: torch.Tensor | None = None,
     r_time_ids: torch.Tensor | None = None,
     min_time_sep: int = 100,
-    chunk_size: int = 2048,
+    chunk_size: int = 1024,
+    cmd_mean_weight: float = DEFAULT_CMD_MEAN_WEIGHT,
+    cmd_max_weight: float = DEFAULT_CMD_MAX_WEIGHT,
 ) -> torch.Tensor:
-    """Exact chunked GPU k-NN mean Euclidean distance with optional cross-trajectory / temporal exclusion."""
-    nq = int(query.shape[0])
-    nr = int(ref.shape[0])
+    """Exact chunked GPU k-NN mean joint distance with optional cross-trajectory / temporal exclusion."""
+    nq = int(z_query.shape[0])
+    nr = int(z_ref.shape[0])
     if nq == 0 or nr == 0:
-        return torch.zeros((nq,), dtype=torch.float32, device=query.device)
+        return torch.zeros((nq,), dtype=torch.float32, device=z_query.device)
 
     use_cross_traj = (
         q_traj_ids is not None
@@ -124,17 +235,23 @@ def _chunked_knn_mean_dist(
     use_time_sep = (not use_cross_traj) and (q_time_ids is not None) and (r_time_ids is not None)
     eff_k = max(1, min(int(k), nr - (1 if (q_traj_ids is r_traj_ids and nr > 1) else 0)))
 
-    out = torch.empty((nq,), dtype=torch.float32, device=query.device)
-    inf_val = torch.tensor(float("inf"), dtype=torch.float32, device=query.device)
+    out = torch.empty((nq,), dtype=torch.float32, device=z_query.device)
+    inf_val = torch.tensor(float("inf"), dtype=torch.float32, device=z_query.device)
     for i0 in range(0, nq, chunk_size):
         i1 = min(nq, i0 + chunk_size)
-        dmat = torch.cdist(query[i0:i1], ref, p=2)  # [C, nr]
+        d2 = _chunked_joint_dist2(
+            z_query[i0:i1],
+            c_query[i0:i1] if c_query is not None else None,
+            z_ref,
+            c_ref,
+            cmd_mean_weight=cmd_mean_weight,
+            cmd_max_weight=cmd_max_weight,
+        )
+        dmat = torch.sqrt(d2.clamp_min(0.0))  # [C, nr]
         if use_cross_traj:
             assert q_traj_ids is not None and r_traj_ids is not None
             same_traj = q_traj_ids[i0:i1].unsqueeze(1) == r_traj_ids.unsqueeze(0)
             valid_cnt = (~same_traj).sum(dim=1)
-            # If every query has >= eff_k cross-traj neighbors, apply strict cross-traj mask;
-            # otherwise fall back row-wise to temporal separation >= min_time_sep.
             d_masked = torch.where(same_traj, inf_val, dmat)
             if (valid_cnt < eff_k).any() and q_time_ids is not None and r_time_ids is not None:
                 near_t = (q_time_ids[i0:i1].unsqueeze(1) - r_time_ids.unsqueeze(0)).abs() < int(min_time_sep)
@@ -148,10 +265,9 @@ def _chunked_knn_mean_dist(
             valid_cnt = (~near_t).sum(dim=1)
             d_masked = torch.where(near_t, inf_val, dmat)
             if (valid_cnt < eff_k).any():
-                # Edge fallback for very short synthetic series: only exclude self (exact 0 distance)
                 if q_time_ids is r_time_ids and nr > 1:
-                    row_idx = torch.arange(i0, i1, device=query.device).unsqueeze(1)
-                    col_idx = torch.arange(nr, device=query.device).unsqueeze(0)
+                    row_idx = torch.arange(i0, i1, device=z_query.device).unsqueeze(1)
+                    col_idx = torch.arange(nr, device=z_query.device).unsqueeze(0)
                     d_self = torch.where(row_idx == col_idx, inf_val, dmat)
                     d_masked = torch.where((valid_cnt < eff_k).unsqueeze(1), d_self, d_masked)
                 else:
@@ -159,7 +275,6 @@ def _chunked_knn_mean_dist(
             dmat = d_masked
 
         vals, _ = torch.topk(dmat, k=eff_k, dim=1, largest=False)
-        # Guard against any rare inf entries if nr < eff_k after masking
         fin = torch.isfinite(vals)
         safe_vals = torch.where(fin, vals, torch.zeros_like(vals))
         out[i0:i1] = safe_vals.sum(dim=1) / fin.float().sum(dim=1).clamp_min(1.0)
@@ -177,6 +292,8 @@ def fit_base_whitening_stats(
     time_ids_unloaded: torch.Tensor | None = None,
     k: int = 16,
     max_ref_samples: int = 4096,
+    cmd_mean_weight: float = DEFAULT_CMD_MEAN_WEIGHT,
+    cmd_max_weight: float = DEFAULT_CMD_MAX_WEIGHT,
 ) -> BaseWhiteningStats:
     """Fit fixed whitening stats on `Old-6 + nominal_anchor` base pool and base unloaded quantile floor."""
     zf = z_slow_base.float()
@@ -200,9 +317,19 @@ def fit_base_whitening_stats(
         tu = tu[idx] if tu is not None else None
         ti = ti[idx] if ti is not None else None
 
-    fu = encode_joint_features(zu, cu, tmp)
+    zu_s, cu_t = normalize_joint_features(zu, cu, tmp)
     d_base = _chunked_knn_mean_dist(
-        fu, fu, k=k, q_traj_ids=tu, r_traj_ids=tu, q_time_ids=ti, r_time_ids=ti
+        zu_s,
+        cu_t,
+        zu_s,
+        cu_t,
+        k=k,
+        q_traj_ids=tu,
+        r_traj_ids=tu,
+        q_time_ids=ti,
+        r_time_ids=ti,
+        cmd_mean_weight=cmd_mean_weight,
+        cmd_max_weight=cmd_max_weight,
     )
     sigma_base_50 = float(torch.quantile(d_base, 0.50).item()) if d_base.numel() > 0 else 0.1
     sigma_base_95 = float(torch.quantile(d_base, 0.95).item()) if d_base.numel() > 0 else 0.2
@@ -213,44 +340,57 @@ def fit_base_whitening_stats(
         c_std=c_std.detach().cpu(),
         sigma_base_50=max(sigma_base_50, 1e-4),
         sigma_base_95=max(sigma_base_95, sigma_base_50 + 1e-4),
+        metric_version=ORTH_CMD_METRIC_VERSION,
     )
 
 
 @torch.no_grad()
 def compute_inverse_density_volume_weights(
-    features_all: torch.Tensor,
+    z_all: torch.Tensor,
     bandwidth: float,
     *,
+    c_all: torch.Tensor | None = None,
+    pair_partner: torch.Tensor | None = None,
     max_ref_samples: int = 8192,
     clip_low_ratio: float = 0.02,
     clip_high_ratio: float = 20.0,
-    chunk_size: int = 2048,
+    chunk_size: int = 1024,
+    cmd_mean_weight: float = DEFAULT_CMD_MEAN_WEIGHT,
+    cmd_max_weight: float = DEFAULT_CMD_MAX_WEIGHT,
 ) -> torch.Tensor:
     """Compute inverse local Parzen density weights `v_i` on `D_hist U D_new` (immune to M-fold duplicate flooding).
 
-    For any cluster duplicated M times, `rho_i = sum_u exp(-0.5 * (d(i,u) / bw)^2)` scales by M,
+    For any cluster duplicated M times, `rho_i = sum_u exp(-0.5 * (D^2(i,u) / bw^2))` scales by M,
     so `v_i = 1 / rho_i` scales by 1/M and total effective cluster volume `sum_{i in C} v_i` is
     strictly invariant to M (up to robust outlier clipping `[0.02 * med, 20.0 * med]`).
     """
-    n = int(features_all.shape[0])
+    n = int(z_all.shape[0])
     if n == 0:
-        return torch.zeros((0,), dtype=torch.float32, device=features_all.device)
+        return torch.zeros((0,), dtype=torch.float32, device=z_all.device)
     bw = max(float(bandwidth), 1e-4)
     inv_2bw2 = -0.5 / (bw * bw)
 
     if n > max_ref_samples:
-        step = max(1, n // max_ref_samples)
-        ref_idx = torch.arange(0, n, step, device=features_all.device)[:max_ref_samples]
-        ref = features_all[ref_idx]
-        scale_factor = float(n) / float(ref.shape[0])
+        ref_idx = _select_ref_indices(n, max_ref_samples, z_all.device, pair_partner=pair_partner)
+        z_ref = z_all[ref_idx]
+        c_ref = c_all[ref_idx] if c_all is not None else None
+        scale_factor = float(n) / float(z_ref.shape[0])
     else:
-        ref = features_all
+        z_ref = z_all
+        c_ref = c_all
         scale_factor = 1.0
 
-    rho = torch.empty((n,), dtype=torch.float32, device=features_all.device)
+    rho = torch.empty((n,), dtype=torch.float32, device=z_all.device)
     for i0 in range(0, n, chunk_size):
         i1 = min(n, i0 + chunk_size)
-        d2 = torch.cdist(features_all[i0:i1], ref, p=2).pow(2)
+        d2 = _chunked_joint_dist2(
+            z_all[i0:i1],
+            c_all[i0:i1] if c_all is not None else None,
+            z_ref,
+            c_ref,
+            cmd_mean_weight=cmd_mean_weight,
+            cmd_max_weight=cmd_max_weight,
+        )
         rho[i0:i1] = torch.exp(d2 * inv_2bw2).sum(dim=1) * scale_factor
 
     v_raw = 1.0 / rho.clamp_min(1e-6)
@@ -270,37 +410,56 @@ def compute_self_calibrated_coverage_and_ratios(
     stats: BaseWhiteningStats,
     z_hist: torch.Tensor | None = None,
     c_hist: torch.Tensor | None = None,
+    new_pair_partner: torch.Tensor | None = None,
+    hist_pair_partner: torch.Tensor | None = None,
     k: int = 16,
     max_new_ref: int = 4096,
+    cmd_mean_weight: float = DEFAULT_CMD_MEAN_WEIGHT,
+    cmd_max_weight: float = DEFAULT_CMD_MAX_WEIGHT,
 ) -> dict[str, Any]:
     """Compute self-calibrated coverage kernel `(q50, q95, sigma_self)`, sample-level `(p_overlap_i, w_i, v_i)`,
     effective volume ratio `K_eff`, and continuous 3-slot mixture `(P_base, P_prot, P_act)`.
+
+    When `new_pair_partner` / `hist_pair_partner` are supplied for 2x mirrored pools, strictly enforces
+    twin-pair symmetry:
+        d_pair = 0.5 * (d_orig + d_mir),   v_pair = 0.5 * (v_orig + v_mir)
+    so every `(orig, mir)` twin receives bit-identical `v_i`, `p_overlap_i`, and `w_i`.
     """
     dev = z_new.device
-    f_new = encode_joint_features(z_new, c_new, stats)
-    n_new = int(f_new.shape[0])
+    zn_s, cn_t = normalize_joint_features(z_new, c_new, stats)
+    n_new = int(zn_s.shape[0])
+    new_p = (
+        new_pair_partner.to(device=dev, dtype=torch.long)
+        if (new_pair_partner is not None and int(new_pair_partner.numel()) == n_new)
+        else None
+    )
 
-    # Subsample ref for O(N_ref^2) self-calibration if huge, preserving uniform trajectory coverage
+    # Subsample ref for O(N_ref^2) self-calibration if huge, preserving uniform paired trajectory coverage
     if n_new > max_new_ref:
-        step = max(1, n_new // max_new_ref)
-        ridx = torch.arange(0, n_new, step, device=dev)[:max_new_ref]
-        f_new_ref = f_new[ridx]
+        ridx = _select_ref_indices(n_new, max_new_ref, dev, pair_partner=new_p)
+        zn_ref = zn_s[ridx]
+        cn_ref = cn_t[ridx]
         tr_ref = traj_new[ridx]
         tm_ref = time_new[ridx]
     else:
-        f_new_ref = f_new
+        zn_ref = zn_s
+        cn_ref = cn_t
         tr_ref = traj_new
         tm_ref = time_new
 
     # 1. Self-calibrated cross-trajectory k-NN scale on D_new floored by base unloaded quantiles
     d_in = _chunked_knn_mean_dist(
-        f_new_ref,
-        f_new_ref,
+        zn_ref,
+        cn_ref,
+        zn_ref,
+        cn_ref,
         k=k,
         q_traj_ids=tr_ref,
         r_traj_ids=tr_ref,
         q_time_ids=tm_ref,
         r_time_ids=tm_ref,
+        cmd_mean_weight=cmd_mean_weight,
+        cmd_max_weight=cmd_max_weight,
     )
     q50_raw = float(torch.quantile(d_in, 0.50).item()) if d_in.numel() > 0 else stats.sigma_base_50
     q95_raw = float(torch.quantile(d_in, 0.95).item()) if d_in.numel() > 0 else stats.sigma_base_95
@@ -310,9 +469,19 @@ def compute_self_calibrated_coverage_and_ratios(
 
     has_hist = z_hist is not None and c_hist is not None and int(z_hist.shape[0]) > 0
     if not has_hist:
-        v_new = compute_inverse_density_volume_weights(f_new, bandwidth=q50)
+        v_new = compute_inverse_density_volume_weights(
+            zn_s,
+            bandwidth=q50,
+            c_all=cn_t,
+            pair_partner=new_p,
+            cmd_mean_weight=cmd_mean_weight,
+            cmd_max_weight=cmd_max_weight,
+        )
+        if new_p is not None:
+            v_new = 0.5 * (v_new + v_new[new_p])
         v_act = float(v_new.sum().item())
         return {
+            "metric_version": ORTH_CMD_METRIC_VERSION,
             "q50_raw": round(q50_raw, 5),
             "q95_raw": round(q95_raw, 5),
             "q50": round(q50, 5),
@@ -332,20 +501,52 @@ def compute_self_calibrated_coverage_and_ratios(
         }
 
     assert z_hist is not None and c_hist is not None
-    f_hist = encode_joint_features(z_hist, c_hist, stats)
-    n_hist = int(f_hist.shape[0])
+    zh_s, ch_t = normalize_joint_features(z_hist, c_hist, stats)
+    n_hist = int(zh_s.shape[0])
+    hist_p = (
+        hist_pair_partner.to(device=dev, dtype=torch.long)
+        if (hist_pair_partner is not None and int(hist_pair_partner.numel()) == n_hist)
+        else None
+    )
 
-    # 2. Sample-level distance, overlap probability, and continuous soft anchor weight w_i in [0, 2]
-    d_hist = _chunked_knn_mean_dist(f_hist, f_new_ref, k=k)
+    # 2. Sample-level distance, twin-pair symmetrization, overlap probability, and soft anchor weight w_i in [0, 2]
+    d_hist = _chunked_knn_mean_dist(
+        zh_s,
+        ch_t,
+        zn_ref,
+        cn_ref,
+        k=k,
+        cmd_mean_weight=cmd_mean_weight,
+        cmd_max_weight=cmd_max_weight,
+    )
+    if hist_p is not None:
+        d_hist = 0.5 * (d_hist + d_hist[hist_p])
     excess = (d_hist - q50).clamp_min(0.0)
     p_overlap = torch.exp(-0.5 * (excess / sigma_self).pow(2))
     w_hist = 2.0 * (1.0 - p_overlap)
 
-    # 3. Inverse-density effective volume weights on D_hist U D_new
-    f_all = torch.cat([f_hist, f_new], dim=0)
-    v_all = compute_inverse_density_volume_weights(f_all, bandwidth=q50)
+    # 3. Inverse-density effective volume weights on D_hist U D_new with twin-pair symmetrization
+    z_all = torch.cat([zh_s, zn_s], dim=0)
+    c_all = torch.cat([ch_t, cn_t], dim=0)
+    all_p: torch.Tensor | None = None
+    if hist_p is not None or new_p is not None:
+        hp = hist_p if hist_p is not None else torch.arange(n_hist, dtype=torch.long, device=dev)
+        np_ = (new_p + n_hist) if new_p is not None else (torch.arange(n_new, dtype=torch.long, device=dev) + n_hist)
+        all_p = torch.cat([hp, np_], dim=0)
+    v_all = compute_inverse_density_volume_weights(
+        z_all,
+        bandwidth=q50,
+        c_all=c_all,
+        pair_partner=all_p,
+        cmd_mean_weight=cmd_mean_weight,
+        cmd_max_weight=cmd_max_weight,
+    )
     v_hist = v_all[:n_hist]
     v_new = v_all[n_hist:]
+    if hist_p is not None:
+        v_hist = 0.5 * (v_hist + v_hist[hist_p])
+    if new_p is not None:
+        v_new = 0.5 * (v_new + v_new[new_p])
 
     # 4. Effective volume ratio K_eff and continuous 3-slot adaptive mixture
     v_prot_t = ((1.0 - p_overlap) * v_hist).sum()
@@ -359,6 +560,7 @@ def compute_self_calibrated_coverage_and_ratios(
     p_base = 1.0 - p_act - p_prot
 
     return {
+        "metric_version": ORTH_CMD_METRIC_VERSION,
         "q50_raw": round(q50_raw, 5),
         "q95_raw": round(q95_raw, 5),
         "q50": round(q50, 5),
@@ -390,7 +592,6 @@ def apply_peak_aref_protection(
     Uncovered samples (`p_overlap <= 0.5`) strictly retain their original graduation `a_ref` bit-identically.
     """
     refresh_mask = p_overlap > float(overlap_threshold)
-    # Broadcast [N] or [B, T] against trailing action dim [..., 22]
     m_exp = refresh_mask.unsqueeze(-1)
     updated = torch.where(m_exp, new_aref, old_aref)
     n_refreshed = int(refresh_mask.sum().item())
@@ -400,9 +601,14 @@ def apply_peak_aref_protection(
 
 __all__ = [
     "BaseWhiteningStats",
+    "DEFAULT_CMD_MAX_WEIGHT",
+    "DEFAULT_CMD_MEAN_WEIGHT",
+    "ORTH_CMD_METRIC_VERSION",
     "apply_peak_aref_protection",
+    "build_mir2x_pair_partner",
     "compute_inverse_density_volume_weights",
     "compute_self_calibrated_coverage_and_ratios",
     "encode_joint_features",
     "fit_base_whitening_stats",
+    "normalize_joint_features",
 ]

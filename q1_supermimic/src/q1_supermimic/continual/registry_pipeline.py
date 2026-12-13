@@ -61,6 +61,7 @@ from q1_supermimic.continual.fast_gpu_core import (
     WeightedStartPoolSpec,
     _rollout_wm_slow_fast as rollout_wm_slow_fast,
     preextract_pool_latents,
+    step_counterfactual_equivariant_dynamics,
     train_continual_wm_step3_cudagraph,
     train_ppo_wm_batched3_pure_fp32,
 )
@@ -87,7 +88,9 @@ from q1_supermimic.continual.real_ingest import (
 )
 from q1_supermimic.continual.self_calibrated_anchor import (
     BaseWhiteningStats,
+    ORTH_CMD_METRIC_VERSION,
     apply_peak_aref_protection,
+    build_mir2x_pair_partner,
     compute_self_calibrated_coverage_and_ratios,
     fit_base_whitening_stats,
 )
@@ -440,11 +443,56 @@ def save_registry(registry_path: Path, registry: dict[str, Any]) -> Path:
 # 1. Automatic Zero-Hand-Tuning Bucket Weight Allocation
 # ---------------------------------------------------------------------------
 
+def _resolve_policy_round_idx(
+    registry: dict[str, Any],
+    policy_id: str | None,
+    ckpt_path: str | Path | None = None,
+    ckpt_sha256: str | None = None,
+) -> int | None:
+    """Resolve the historical graduation round index of a selected base policy (for rollback bucket filtering)."""
+    pid = str(policy_id or "").strip()
+    sha = str(ckpt_sha256 or "").strip()
+    ckpt_res = str(Path(ckpt_path).resolve()) if ckpt_path else ""
+
+    base = registry.get("base_model") or {}
+    base_pid = str(base.get("policy_id") or "")
+    base_sha = str(base.get("ckpt_sha256") or "")
+    base_ckpt = str(Path(base["ckpt_path"]).resolve()) if base.get("ckpt_path") else ""
+    if (pid and pid == base_pid) or (sha and base_sha and sha == base_sha) or (ckpt_res and base_ckpt and ckpt_res == base_ckpt):
+        return 0
+
+    rmap = registry.get("policy_round_map") or {}
+    if pid and pid in rmap and rmap[pid] is not None:
+        return int(rmap[pid])
+
+    for b in (registry.get("buckets") or {}).values():
+        b_round = b.get("graduated_round_idx")
+        if b_round is None:
+            continue
+        b_pid = str(b.get("graduated_policy_id") or "")
+        b_ckpt = str(Path(b["graduated_model_ckpt"]).resolve()) if b.get("graduated_model_ckpt") else ""
+        if (pid and b_pid and pid == b_pid) or (ckpt_res and b_ckpt and ckpt_res == b_ckpt):
+            return int(b_round)
+
+    head = registry.get("head_model") or {}
+    head_pid = str(head.get("policy_id") or "")
+    head_sha = str(head.get("ckpt_sha256") or "")
+    head_ckpt = str(Path(head["ckpt_path"]).resolve()) if head.get("ckpt_path") else ""
+    if (pid and pid == head_pid) or (sha and head_sha and sha == head_sha) or (ckpt_res and head_ckpt and ckpt_res == head_ckpt):
+        if head.get("round_idx") is not None:
+            return int(head["round_idx"])
+    return None
+
+
 def compute_sampling_weights(
     registry: dict[str, Any],
     active_task: str,
 ) -> dict[str, Any]:
     """Compute deterministic per-bucket sampling & anchor weights directly from registry state.
+
+    Supports base-model rollback protection: when `head_model.round_idx` (or resolved policy round)
+    is earlier than newer graduated buckets, ONLY graduated buckets with
+    `graduated_round_idx <= base_model_round` are activated.
 
     Supports two modes controlled by `registry.get("mode", "bucketed")`:
       1. `task_free` (70/15/15 unlabeled stream):
@@ -469,9 +517,26 @@ def compute_sampling_weights(
     nominal_tasks = sorted(
         k for k, v in buckets.items() if v.get("role") == "nominal_anchor" and k != active_task
     )
-    grad_tasks = sorted(
+    head_info = registry.get("head_model") or {}
+    base_round_limit = head_info.get("round_idx")
+    if base_round_limit is None:
+        base_round_limit = _resolve_policy_round_idx(
+            registry,
+            head_info.get("policy_id"),
+            head_info.get("ckpt_path"),
+            head_info.get("ckpt_sha256"),
+        )
+    all_grad_tasks = sorted(
         k for k, v in buckets.items() if v.get("role") == "graduated" and k != active_task
     )
+    grad_tasks: list[str] = []
+    filtered_future_grad_tasks: list[str] = []
+    for k in all_grad_tasks:
+        gr = buckets[k].get("graduated_round_idx")
+        if base_round_limit is not None and gr is not None and int(gr) > int(base_round_limit):
+            filtered_future_grad_tasks.append(k)
+        else:
+            grad_tasks.append(k)
     k_load = len(grad_tasks)
     has_nominal = len(nominal_tasks) > 0
 
@@ -545,6 +610,8 @@ def compute_sampling_weights(
         return {
             "mode": "task_free",
             "active_task": active_task,
+            "base_model_round_limit": int(base_round_limit) if base_round_limit is not None else None,
+            "filtered_future_grad_tasks": filtered_future_grad_tasks,
             "k_load_graduated": k_load,
             "has_nominal_anchor": has_nominal,
             "w_active": round(w_active, 6),
@@ -638,6 +705,8 @@ def compute_sampling_weights(
     return {
         "mode": "bucketed",
         "active_task": active_task,
+        "base_model_round_limit": int(base_round_limit) if base_round_limit is not None else None,
+        "filtered_future_grad_tasks": filtered_future_grad_tasks,
         "k_load_graduated": k_load,
         "has_nominal_anchor": has_nominal,
         "w_active": round(w_active, 6),
@@ -832,6 +901,7 @@ def load_pool_with_optional_static_aref(
     )
     a_ref = None
     aref_valid = None
+    aref_equivariant = False
     label = Path(pool_pt_path).stem
     ckpt = ""
 
@@ -839,6 +909,7 @@ def load_pool_with_optional_static_aref(
         a_ref = d["static_a_ref"].to(device=device, dtype=torch.float32)
         aref_valid = d["static_a_ref_valid"].to(device=device, dtype=torch.bool)
         meta = d.get("static_a_ref_meta", {})
+        aref_equivariant = bool(meta.get("equivariant_projected", False))
         label = str(meta.get("ref_label", label))
         ckpt = str(meta.get("ref_checkpoint", ""))
     elif aref_sidecar_path is not None and Path(aref_sidecar_path).is_file():
@@ -848,6 +919,7 @@ def load_pool_with_optional_static_aref(
             payload = torch.load(aref_sidecar_path, map_location="cpu", weights_only=False)
         a_ref = payload["a_ref"].to(device=device, dtype=torch.float32)
         aref_valid = payload["aref_valid"].to(device=device, dtype=torch.bool)
+        aref_equivariant = bool(payload.get("equivariant_projected", False))
         label = str(payload.get("ref_label", Path(aref_sidecar_path).stem))
         ckpt = str(payload.get("ref_checkpoint", ""))
 
@@ -860,6 +932,7 @@ def load_pool_with_optional_static_aref(
         )
         pool._static_aref = a_ref  # type: ignore[attr-defined]
         pool._static_aref_valid = aref_valid  # type: ignore[attr-defined]
+        pool._static_aref_equivariant = bool(aref_equivariant)  # type: ignore[attr-defined]
         pool._static_aref_label = label  # type: ignore[attr-defined]
         pool._static_aref_ckpt = ckpt  # type: ignore[attr-defined]
     if bucket_weight is not None:
@@ -1107,7 +1180,7 @@ def get_or_build_shared_old6_aref(
     cdir.mkdir(parents=True, exist_ok=True)
     src_sha = sha256_short(src_pt)
     m0_sha = sha256_short(m0_ckpt)
-    cached_pt = cdir / f"static_aref_{m0_sha}_{src_pt.stem}_{src_sha}.pt"
+    cached_pt = cdir / f"static_aref_eqv1_{m0_sha}_{src_pt.stem}_{src_sha}.pt"
     if cached_pt.is_file():
         p_meta = torch.load(cached_pt, map_location="cpu", weights_only=False)
         meta = {
@@ -1115,6 +1188,7 @@ def get_or_build_shared_old6_aref(
             "sha256_short": sha256_short(cached_pt),
             "n_valid_starts": int(p_meta["aref_valid"].sum().item()),
             "shape": list(p_meta["a_ref"].shape),
+            "equivariant_projected": bool(p_meta.get("equivariant_projected", False)),
             "source": f"shared_cache:{cached_pt}",
         }
         del p_meta
@@ -1262,6 +1336,7 @@ def init_registry(
             "created_utc": _utc_now(),
         },
         "policy_lineage": lineage,
+        "policy_round_map": {m0_policy_id: 0},
         "sim_anchors": {
             "old6_gt": {
                 "pt_path": str(Path(old6_gt_pt).resolve()),
@@ -2371,6 +2446,7 @@ def graduate_task_bucket(
         "created_utc": _utc_now(),
     }
     registry["policy_lineage"][str(model_policy_id)] = str(model_ckpt)
+    registry.setdefault("policy_round_map", {})[str(model_policy_id)] = new_round
     registry["history"].append({
         "event": "graduate",
         "utc": _utc_now(),
@@ -2406,13 +2482,19 @@ def fit_and_persist_base_whitening_stats(
     device: str = "cuda:0",
     max_per_pool: int = 8192,
 ) -> BaseWhiteningStats:
-    """Fit fixed `(z_slow, c_cmd)` whitening + `(sigma_base_50, sigma_base_95)` strictly on base pools
-    (`Old-6 GT + Old-6 RTS + optional nominal_anchor`) and persist into `continual_registry.json`.
+    """Fit bilaterally symmetric fixed `(z_slow, c_cmd)` whitening + `(sigma_base_50, sigma_base_95)`
+    strictly on base pools (`Old-6 GT + Old-6 RTS + optional nominal_anchor`) using the orthogonal
+    command-axis metric (`orth_cmd_max_v2`), and persist into `continual_registry.json`.
     NEVER peeks at any future continual batches!
     """
     existing = registry.get("base_whitening_stats")
     has_nom = nominal_pool is not None
-    if existing and (bool(existing.get("includes_nominal_anchor", False)) == has_nom):
+    if (
+        existing
+        and (bool(existing.get("includes_nominal_anchor", False)) == has_nom)
+        and (str(existing.get("metric_version", "")) == ORTH_CMD_METRIC_VERSION)
+        and bool(existing.get("symmetric_paired", False))
+    ):
         return BaseWhiteningStats.from_dict(existing, device=device)
 
     pools_in: list[ExperiencePool] = [old6_gt_pool, old6_rts_pool]
@@ -2424,25 +2506,48 @@ def fit_and_persist_base_whitening_stats(
     traj_parts: list[torch.Tensor] = []
     time_parts: list[torch.Tensor] = []
     traj_off = 0
+    half_cap = max(1, int(max_per_pool) // 2)
 
     for p in pools_in:
-        if not hasattr(p, "_pre_z_slow"):
+        if not (hasattr(p, "_pre_z_slow") and hasattr(p, "_pre_z_slow_mir")):
             preextract_pool_latents(
-                p, m0_bundle.history_encoder, m0_bundle.fast_encoder, min_age=16, include_mirror=False
+                p, m0_bundle.history_encoder, m0_bundle.fast_encoder, min_age=16, include_mirror=True
             )
         bb, tt = p.valid_bptt_starts(64, respect_valid=True)
         if int(bb.numel()) < 64:
             bb, tt = p.valid_bptt_starts(16, respect_valid=True)
-        n = int(bb.numel())
-        if n > max_per_pool:
-            step = max(1, n // max_per_pool)
-            bb = bb[::step][:max_per_pool]
-            tt = tt[::step][:max_per_pool]
-        zs_parts.append(p._pre_z_slow[bb, tt].float().to(device))  # type: ignore[attr-defined]
-        cmd_parts.append(p.command[bb, tt].float().to(device))
-        traj_parts.append(bb.long().to(device) + traj_off)
-        time_parts.append(tt.long().to(device))
-        traj_off += int(p.state_57.shape[0]) + 1
+
+        b_tot = int(p.state_57.shape[0])
+        is_mir2x = bool(getattr(p, "_is_mirrored_2x", False)) and (b_tot >= 2) and (b_tot % 2 == 0)
+        if is_mir2x:
+            n_orig_tr = b_tot // 2
+            orig_m = bb < n_orig_tr
+            bb_o, tt_o = bb[orig_m], tt[orig_m]
+            if int(bb_o.numel()) == 0:
+                bb_o, tt_o = bb, tt
+        else:
+            n_orig_tr = b_tot
+            bb_o, tt_o = bb, tt
+
+        n_o = int(bb_o.numel())
+        if n_o > half_cap:
+            step = max(1, n_o // half_cap)
+            bb_o = bb_o[::step][:half_cap]
+            tt_o = tt_o[::step][:half_cap]
+
+        z_o = p._pre_z_slow[bb_o, tt_o].float().to(device)  # type: ignore[attr-defined]
+        c_o = p.command[bb_o, tt_o].float().to(device)
+        z_m = p._pre_z_slow_mir[bb_o, tt_o].float().to(device)  # type: ignore[attr-defined]
+        c_m = mirror_q1_command(c_o)
+        # Share identical orig trajectory ID across (orig, mir) twins so cross-traj floor excludes self-mirror!
+        tr_o = (bb_o.long().to(device) % max(n_orig_tr, 1)) + traj_off
+        ti_o = tt_o.long().to(device)
+
+        zs_parts.append(torch.cat([z_o, z_m], dim=0))
+        cmd_parts.append(torch.cat([c_o, c_m], dim=0))
+        traj_parts.append(torch.cat([tr_o, tr_o], dim=0))
+        time_parts.append(torch.cat([ti_o, ti_o], dim=0))
+        traj_off += max(n_orig_tr, 1) + 1
 
     z_all_base = torch.cat(zs_parts, dim=0)
     c_all_base = torch.cat(cmd_parts, dim=0)
@@ -2462,6 +2567,7 @@ def fit_and_persist_base_whitening_stats(
     )
     d_stats = stats.to_dict()
     d_stats["includes_nominal_anchor"] = has_nom
+    d_stats["symmetric_paired"] = True
     d_stats["fitted_utc"] = _utc_now()
     registry["base_whitening_stats"] = d_stats
     save_registry(registry_path, registry)
@@ -2506,6 +2612,7 @@ def eval_static_anchor_buckets(
     for name, pool, weight in named_pools:
         bb, tt = pool.valid_bptt_starts(min_age, respect_valid=True)
         assert hasattr(pool, "_static_aref"), f"Bucket {name} missing _static_aref"
+        is_eq = bool(getattr(pool, "_static_aref_equivariant", False))
         n_avail = int(bb.numel())
         if n_avail > max_samples:
             step = max(1, n_avail // max_samples)
@@ -2525,6 +2632,20 @@ def eval_static_anchor_buckets(
                 device=device,
             )
             pred = actor(td).float()
+            if is_eq:
+                zs_m = slow_enc(mirror_q1_enc_frame(st["enc_history"]), st["enc_valid_mask"]).float()
+                zf_m = fast_enc(mirror_q1_enc_frame(st["fast_enc_history"]), st["fast_enc_valid_mask"]).float()
+                td_m = TensorDict(
+                    {
+                        "history": mirror_q1_actor_obs(st["sensor_window"]),
+                        "command": mirror_q1_command(st["command"]),
+                        "context": torch.cat([zs_m, zf_m], dim=-1),
+                    },
+                    batch_size=[int(b.shape[0])],
+                    device=device,
+                )
+                pred_m = actor(td_m).float()
+                pred = 0.5 * (pred + mirror_q1_dof(pred_m))
             ref = pool._static_aref[b, t0].to(device)  # type: ignore[attr-defined]
             d2 = (pred - ref).pow(2)
             sq_sum += float(d2.sum().item())
@@ -2560,17 +2681,20 @@ def precompute_static_anchor_eval_cache(
     for name, pool, weight in named_pools:
         bb, tt = pool.valid_bptt_starts(min_age, respect_valid=True)
         assert hasattr(pool, "_static_aref"), f"Bucket {name} missing _static_aref"
+        is_eq = bool(getattr(pool, "_static_aref_equivariant", False))
         n_avail = int(bb.numel())
         if n_avail > max_samples:
             step = max(1, n_avail // max_samples)
             idx = torch.arange(0, n_avail, step, device=bb.device)[:max_samples]
             bb, tt = bb[idx], tt[idx]
         sw_list, cmd_list, ctx_list, ref_list = [], [], [], []
+        sw_m_list, cmd_m_list, ctx_m_list = [], [], []
         has_pre = hasattr(pool, "_pre_z_slow") and hasattr(pool, "_pre_z_fast")
+        has_pre_mir = has_pre and hasattr(pool, "_pre_z_slow_mir") and hasattr(pool, "_pre_z_fast_mir")
         for i0 in range(0, int(bb.numel()), 1024):
             b = bb[i0 : i0 + 1024]
             t0 = tt[i0 : i0 + 1024]
-            if has_pre:
+            if has_pre and (not is_eq or has_pre_mir):
                 dev = pool.device
                 ep_start = pool.starts[b, t0]
                 offs = torch.arange(-(H_a - 1), 1, device=dev, dtype=torch.long).unsqueeze(0)
@@ -2580,24 +2704,42 @@ def precompute_static_anchor_eval_cache(
                 cmd = pool.command[b, t0].float()
                 zs = pool._pre_z_slow[b, t0].float()  # type: ignore[attr-defined]
                 zf = pool._pre_z_fast[b, t0].float()  # type: ignore[attr-defined]
+                if is_eq:
+                    zs_m = pool._pre_z_slow_mir[b, t0].float()  # type: ignore[attr-defined]
+                    zf_m = pool._pre_z_fast_mir[b, t0].float()  # type: ignore[attr-defined]
+                    sw_m_list.append(mirror_q1_actor_obs(sw).to(device).detach())
+                    cmd_m_list.append(mirror_q1_command(cmd).to(device).detach())
+                    ctx_m_list.append(torch.cat([zs_m, zf_m], dim=-1).to(device).detach())
             else:
                 st = extract_bptt_starts(pool, b, t0, L_s, L_f, H_a, align_slow_anchor=False, slow_interval=24)
                 sw = st["sensor_window"].float()
                 cmd = st["command"].float()
                 zs = slow_enc(st["enc_history"], st["enc_valid_mask"]).float()
                 zf = fast_enc(st["fast_enc_history"], st["fast_enc_valid_mask"]).float()
+                if is_eq:
+                    zs_m = slow_enc(mirror_q1_enc_frame(st["enc_history"]), st["enc_valid_mask"]).float()
+                    zf_m = fast_enc(mirror_q1_enc_frame(st["fast_enc_history"]), st["fast_enc_valid_mask"]).float()
+                    sw_m_list.append(mirror_q1_actor_obs(sw).to(device).detach())
+                    cmd_m_list.append(mirror_q1_command(cmd).to(device).detach())
+                    ctx_m_list.append(torch.cat([zs_m, zf_m], dim=-1).to(device).detach())
             sw_list.append(sw.to(device).detach())
             cmd_list.append(cmd.to(device).detach())
             ctx_list.append(torch.cat([zs, zf], dim=-1).to(device).detach())
             ref_list.append(pool._static_aref[b, t0].float().to(device).detach())  # type: ignore[attr-defined]
-        cache.append({
+        entry: dict[str, Any] = {
             "name": name,
             "weight": float(weight),
+            "equivariant_projected": is_eq,
             "sw": torch.cat(sw_list, dim=0),
             "cmd": torch.cat(cmd_list, dim=0),
             "ctx": torch.cat(ctx_list, dim=0),
             "a_ref": torch.cat(ref_list, dim=0),
-        })
+        }
+        if is_eq:
+            entry["sw_m"] = torch.cat(sw_m_list, dim=0)
+            entry["cmd_m"] = torch.cat(cmd_m_list, dim=0)
+            entry["ctx_m"] = torch.cat(ctx_m_list, dim=0)
+        cache.append(entry)
     return cache
 
 
@@ -2616,12 +2758,26 @@ def eval_static_anchor_from_cache(
     for item in anchor_cache:
         name = str(item["name"])
         weight = float(item["weight"])
-        td = TensorDict(
-            {"history": item["sw"], "command": item["cmd"], "context": item["ctx"]},
-            batch_size=[int(item["cmd"].shape[0])],
-            device=device,
-        )
-        pred = actor(td).float()
+        n = int(item["cmd"].shape[0])
+        if bool(item.get("equivariant_projected", False)) and "sw_m" in item:
+            td = TensorDict(
+                {
+                    "history": torch.cat([item["sw"], item["sw_m"]], dim=0),
+                    "command": torch.cat([item["cmd"], item["cmd_m"]], dim=0),
+                    "context": torch.cat([item["ctx"], item["ctx_m"]], dim=0),
+                },
+                batch_size=[2 * n],
+                device=device,
+            )
+            pred_both = actor(td).float()
+            pred = 0.5 * (pred_both[:n] + mirror_q1_dof(pred_both[n:]))
+        else:
+            td = TensorDict(
+                {"history": item["sw"], "command": item["cmd"], "context": item["ctx"]},
+                batch_size=[n],
+                device=device,
+            )
+            pred = actor(td).float()
         mse = float((pred - item["a_ref"]).pow(2).mean().item())
         per_bucket[name] = round(mse, 7)
         if name.startswith("old6"):
@@ -3020,6 +3176,87 @@ def eval_lr_knee_symmetry_from_cache(
     }
 
 
+Q1_CORONAL_DOF_INDICES: tuple[int, ...] = (1, 2, 5, 7, 8, 11, 12, 13)
+
+
+@torch.no_grad()
+def precompute_whole_body_symmetry_cache(
+    wm_bundle,
+    pool: ExperiencePool,
+    *,
+    min_age: int = 16,
+    max_starts: int = 1024,
+) -> dict[str, Any]:
+    """Precompute GPU cache for <1ms whole-body 22-DoF + coronal mirror-equivariance audit (report-only)."""
+    disable_tf32()
+    bb, tt = pool.valid_bptt_starts(min_age, respect_valid=True)
+    n_all = int(bb.numel())
+    if n_all > max_starts:
+        step = max(1, n_all // max_starts)
+        bb = bb[::step][:max_starts]
+        tt = tt[::step][:max_starts]
+    n = int(bb.numel())
+    L_s = int(wm_bundle.history_encoder.history_length)
+    L_f = int(wm_bundle.fast_encoder.history_length)
+    H_a = int(wm_bundle.history_length)
+    st = extract_bptt_starts(pool, bb, tt, L_s, L_f, H_a, align_slow_anchor=False, slow_interval=24)
+
+    eh_o, fh_o, sw_o, cmd_o = st["enc_history"], st["fast_enc_history"], st["sensor_window"], st["command"]
+    eh_m = mirror_q1_enc_frame(eh_o)
+    fh_m = mirror_q1_enc_frame(fh_o)
+    sw_m = mirror_q1_actor_obs(sw_o)
+    cmd_m = mirror_q1_command(cmd_o)
+    em = st["enc_valid_mask"]
+    fm = st["fast_enc_valid_mask"]
+
+    zs_o = wm_bundle.history_encoder.eval()(eh_o, em).float()
+    zf_o = wm_bundle.fast_encoder.eval()(fh_o, fm).float()
+    zs_m = wm_bundle.history_encoder.eval()(eh_m, em).float()
+    zf_m = wm_bundle.fast_encoder.eval()(fh_m, fm).float()
+    return {
+        "n": n,
+        "action_scale": float(wm_bundle.env_cfg.action_scale),
+        "sw_o": sw_o.detach(),
+        "cmd_o": cmd_o.detach(),
+        "ctx_o": torch.cat([zs_o, zf_o], dim=-1).detach(),
+        "sw_m": sw_m.detach(),
+        "cmd_m": cmd_m.detach(),
+        "ctx_m": torch.cat([zs_m, zf_m], dim=-1).detach(),
+    }
+
+
+@torch.no_grad()
+def eval_whole_body_symmetry_from_cache(
+    cur_bundle,
+    wb_cache: dict[str, Any],
+) -> dict[str, Any]:
+    """<1ms pure-Actor whole-body 22-DoF + coronal mirror-equivariance audit from frozen latents (report-only)."""
+    disable_tf32()
+    actor = cur_bundle.actor.eval()
+    device = str(actor.mlp[0].weight.device)
+    n = int(wb_cache["n"])
+    if n <= 0:
+        return {"n_states": 0, "full22_equiv_rmse_rad": 0.0, "coronal_equiv_rmse_rad": 0.0, "coronal_bias_max_rad": 0.0}
+    a_o = actor(
+        TensorDict({"history": wb_cache["sw_o"], "command": wb_cache["cmd_o"], "context": wb_cache["ctx_o"]}, batch_size=[n], device=device)
+    ).float()
+    a_m = actor(
+        TensorDict({"history": wb_cache["sw_m"], "command": wb_cache["cmd_m"], "context": wb_cache["ctx_m"]}, batch_size=[n], device=device)
+    ).float()
+    action_scale = float(wb_cache["action_scale"])
+    diff_rad = (a_o - mirror_q1_dof(a_m)) * action_scale  # [n, 22]
+    cor_idx = list(Q1_CORONAL_DOF_INDICES)
+    diff_cor = diff_rad[:, cor_idx]
+    cor_bias = diff_cor.mean(dim=0).abs()
+    return {
+        "n_states": n,
+        "full22_equiv_rmse_rad": round(float(diff_rad.pow(2).mean().sqrt().item()), 5),
+        "coronal_equiv_rmse_rad": round(float(diff_cor.pow(2).mean().sqrt().item()), 5),
+        "coronal_bias_max_rad": round(float(cor_bias.max().item()), 5),
+        "knee_equiv_rmse_rad": round(float(diff_rad[:, [3, 9]].pow(2).mean().sqrt().item()), 5),
+    }
+
+
 @torch.no_grad()
 def eval_real_pool_wm_imagination(
     bundle,
@@ -3175,6 +3412,8 @@ def precompute_wm_imagination_cache(
         st = extract_bptt_starts(pool, b, t0, L_s, L_f, h_len, align_slow_anchor=False, slow_interval=24)
         zs = slow_enc(st["enc_history"], st["enc_valid_mask"]).float().detach()
         zf = fast_enc(st["fast_enc_history"], st["fast_enc_valid_mask"]).float().detach()
+        zs_m = slow_enc(mirror_q1_enc_frame(st["enc_history"]), st["enc_valid_mask"]).float().detach()
+        zf_m = fast_enc(mirror_q1_enc_frame(st["fast_enc_history"]), st["fast_enc_valid_mask"]).float().detach()
         chunks.append({
             "state": st["state"].detach(),
             "prev_action": st["prev_action"].detach(),
@@ -3183,6 +3422,8 @@ def precompute_wm_imagination_cache(
             "pad_mask": st["pad_mask"].detach(),
             "z_slow": zs,
             "z_fast": zf,
+            "z_slow_mir": zs_m,
+            "z_fast_mir": zf_m,
             "sim_ctx": torch.cat([zs, zf], dim=-1).detach(),
         })
     return {"n_eval": n_eval, "device": device, "chunks": chunks}
@@ -3198,7 +3439,7 @@ def eval_real_pool_wm_imagination_from_cache(
     gamma: float = 0.99,
     seed: int = 777,
 ) -> dict[str, Any]:
-    """Zero-TCN batched H=24 WM imagination rollout from pre-extracted GPU cache (~0.04s/pool)."""
+    """Zero-TCN batched H=24 counterfactual mirror-equivariant WM imagination rollout (~0.04s/pool)."""
     from q1_supermimic.env.task_reward import compute_q1_hard_termination
 
     disable_tf32()
@@ -3210,31 +3451,61 @@ def eval_real_pool_wm_imagination_from_cache(
     ret_tot_list: list[torch.Tensor] = []
     surv_list: list[torch.Tensor] = []
     fork_devs = [device] if device.startswith("cuda") else []
-    with torch.random.fork_rng(devices=fork_devs):
-        torch.manual_seed(seed)
-        if device.startswith("cuda"):
-            torch.cuda.manual_seed_all(seed)
-        for ch in val_cache["chunks"]:
-            bsz = int(ch["state"].shape[0])
-            td_reset = TensorDict(
-                {k: v.clone() for k, v in ch.items()},
-                batch_size=[bsz],
-                device=device,
-            )
-            obs = wm_env.reset(td_reset)
-            alive = torch.ones((bsz,), dtype=torch.float32, device=device)
-            ret_t = torch.zeros_like(alive)
-            for k in range(horizon):
-                act = actor(obs).float().clamp(-bound, bound)
-                obs, tot_r, _, _, _ = wm_env.step(act)
-                hard_done = compute_q1_hard_termination(wm_env.rep_state, reward_cfg)
-                non_fin = (~torch.isfinite(wm_env.rep_state).all(dim=-1)) | (~torch.isfinite(tot_r))
-                done = hard_done | non_fin
-                w = (gamma ** k) * alive
-                ret_t += w * torch.where(non_fin, torch.zeros_like(tot_r), tot_r)
-                alive = alive * (1.0 - done.float())
-            ret_tot_list.append(ret_t.detach().cpu())
-            surv_list.append(alive.detach().cpu())
+    orig_step_fn = getattr(wm_env, "_step_dyn_sf_fn", None)
+    try:
+        with torch.random.fork_rng(devices=fork_devs):
+            torch.manual_seed(seed)
+            if device.startswith("cuda"):
+                torch.cuda.manual_seed_all(seed)
+            for ch in val_cache["chunks"]:
+                bsz = int(ch["state"].shape[0])
+                has_mir = ("z_slow_mir" in ch) and ("z_fast_mir" in ch) and (wm_env.latent_dynamics is not None)
+                if has_mir:
+                    zsm_cur = ch["z_slow_mir"].clone()
+                    zfm_cur = ch["z_fast_mir"].clone()
+
+                    def _eval_equiv_step(rep_c, act_c, aux_c, zs_c, zf_c):
+                        na, nr, nzf, nzfm = step_counterfactual_equivariant_dynamics(
+                            wm_env.dynamics,
+                            wm_env.latent_dynamics,
+                            rep_c,
+                            act_c,
+                            aux_c,
+                            zs_c,
+                            zf_c,
+                            zsm_cur,
+                            zfm_cur,
+                        )
+                        zfm_cur.copy_(nzfm)
+                        return na, nr, nzf
+
+                    wm_env._step_dyn_sf_fn = _eval_equiv_step
+                elif orig_step_fn is not None:
+                    wm_env._step_dyn_sf_fn = orig_step_fn
+
+                reset_fields = {k: v.clone() for k, v in ch.items() if k not in ("z_slow_mir", "z_fast_mir")}
+                td_reset = TensorDict(
+                    reset_fields,
+                    batch_size=[bsz],
+                    device=device,
+                )
+                obs = wm_env.reset(td_reset)
+                alive = torch.ones((bsz,), dtype=torch.float32, device=device)
+                ret_t = torch.zeros_like(alive)
+                for k in range(horizon):
+                    act = actor(obs).float().clamp(-bound, bound)
+                    obs, tot_r, _, _, _ = wm_env.step(act)
+                    hard_done = compute_q1_hard_termination(wm_env.rep_state, reward_cfg)
+                    non_fin = (~torch.isfinite(wm_env.rep_state).all(dim=-1)) | (~torch.isfinite(tot_r))
+                    done = hard_done | non_fin
+                    w = (gamma ** k) * alive
+                    ret_t += w * torch.where(non_fin, torch.zeros_like(tot_r), tot_r)
+                    alive = alive * (1.0 - done.float())
+                ret_tot_list.append(ret_t.detach().cpu())
+                surv_list.append(alive.detach().cpu())
+    finally:
+        if orig_step_fn is not None:
+            wm_env._step_dyn_sf_fn = orig_step_fn
 
     rt = torch.cat(ret_tot_list)
     sv = torch.cat(surv_list)
@@ -3412,44 +3683,37 @@ def evaluate_tier1_gate(
       - `bucketed` mode: graduated bucket anchor_mse budget (5e-4 per-round / bounded multi-round),
         graduated WM H24 <= 10% degradation, active knee equivariance <= 0.025 rad.
       - `task_free` mode:
-          * Round 1 (cold-start from sim M_0, matching bucketed R1): cumulative M_0 base anchor
-            `old_anchor_mse < 2.5e-3` (with Tier-2 20-seed closed-loop hard gate verifying Old-6/Unl).
-          * Round >= 2 (incremental warm-start from M_{k-1}): STRICT single-round base-anchor drift
-            `head_step_anchor_mse["old_anchor_mse"] < 5e-4` AND bounded cumulative M_0 cap
-            `old_anchor_mse < 2.5e-3 + 5e-4 * (round_idx_target - 1)`.
-          * ALL historical real batch Val WM H24 <= 10% degradation, active knee equivariance <= 0.025 rad.
+          * `P_base` (which anchors to `M_0` in PPO loss) is verified strictly against the cumulative `M_0`
+            anchor cap `old_anchor_mse < max(2.5e-3, head_old_anchor_mse + 5e-4)` — never imposing a
+            conflicting `< 5e-4` `head_model` spherical clip on `P_base` (eliminating warm-start pullback
+            false rejections while keeping `head_step_anchor_mse` as telemetry).
+          * Protected historical real pool `P_prot` (`w_i >= 1.0`, anchored to each batch's graduated peak
+            `a_ref`) strictly enforces BOTH single-step `< 5e-4` vs `head_model` AND steady-state `< 2.5e-3`
+            vs peak `a_ref`.
+          * ALL historical real batch Val WM H24 `<= 10%` degradation; active knee equivariance `<= 0.025 rad`
+            (whole-body 22-DoF equivariance residuals are recorded in reports only, with no added hard gate).
     """
     failures: list[str] = []
     anc = candidate.get("static_anchor_mse", {})
-    head_step_anc = candidate.get("head_step_anchor_mse", {})
     wm_eval = candidate.get("graduated_wm_h24", {})
     head_anc_map = graduated_head_anchor_mse or {}
     age_map = graduated_round_ages or {}
 
     if task_free_mode:
         eff_round = max(1, int(round_idx_target))
-        eff_warmstart = (eff_round >= 2) if is_warmstart_round is None else bool(is_warmstart_round)
-        cum_base_cap = float(base_cold_anchor_limit) + float(anchor_mse_limit) * max(0, eff_round - 1)
         if head_old_anchor_mse is not None:
-            cum_base_cap = max(cum_base_cap, float(head_old_anchor_mse) + float(anchor_mse_limit))
+            cum_base_cap = max(float(base_cold_anchor_limit), float(head_old_anchor_mse) + float(anchor_mse_limit))
+        else:
+            cum_base_cap = float(base_cold_anchor_limit) + float(anchor_mse_limit) * max(0, eff_round - 1)
         if "old_anchor_mse" in anc:
             old_mse = float(anc["old_anchor_mse"])
             if old_mse >= cum_base_cap:
                 failures.append(f"base_old_anchor_cum_mse({old_mse:.6f}>={cum_base_cap:.1e},r={eff_round})")
-        if eff_warmstart and head_step_anc:
-            step_old = head_step_anc.get("old_anchor_mse")
-            if step_old is not None and float(step_old) >= float(anchor_mse_limit):
-                failures.append(f"base_old_anchor_step_mse({float(step_old):.6f}>={anchor_mse_limit:.1e})")
-            for bname in base_anchor_names:
-                if bname in head_step_anc and not bname.startswith("old6"):
-                    bmse = float(head_step_anc[bname])
-                    # Real nominal anchor tracks same-round drift with minor real-domain slack (1.2x = 6e-4)
-                    b_lim = float(anchor_mse_limit) * 1.2
-                    if bmse >= b_lim:
-                        failures.append(f"base_anchor_step_mse:{bname}({bmse:.6f}>={b_lim:.1e})")
-        # Universal Tier-1 protected historical anchor gate (w_i >= 1.0, i.e., p_overlap_i <= 0.5):
-        # Single-step drift vs previous head_model < 5e-4 AND steady-state drift vs fixed peak a_ref < 2.5e-3
-        # (no Round-5 1.5e-3 deadlock cliff!).
+        # Universal Tier-1 protected historical anchor gate (w_i >= 1.0, i.e., p_overlap_i <= 0.5)
+        # evaluated cleanly in orthogonal (equivariant, anti-equivariant) subspaces:
+        #   1. Equivariant single-step drift vs previous head_model < 5e-4
+        #   2. Equivariant steady-state drift vs fixed peak a_ref < 2.5e-3
+        #   3. Anti-equivariant energy inflation vs previous head_model < 5e-4 (allows noise -> 0!)
         prot_anc = candidate.get("protected_hist_anchor_mse")
         if isinstance(prot_anc, dict) and int(prot_anc.get("n_protected_starts", 0)) > 0:
             step_p = prot_anc.get("weighted_step_mse_vs_head")
@@ -3461,6 +3725,11 @@ def evaluate_tier1_gate(
             if cum_p is not None and float(cum_p) >= float(protected_peak_anchor_limit):
                 failures.append(
                     f"protected_hist_peak_anchor_mse({float(cum_p):.6f}>={protected_peak_anchor_limit:.1e})"
+                )
+            anti_inf = prot_anc.get("weighted_anti_inflate_mse")
+            if anti_inf is not None and float(anti_inf) >= float(anchor_mse_limit):
+                failures.append(
+                    f"protected_hist_anti_inflate_mse({float(anti_inf):.6f}>={anchor_mse_limit:.1e})"
                 )
         for gt in graduated_tasks:
             base = graduated_wm_baselines.get(gt)
@@ -4135,50 +4404,120 @@ def _build_protected_hist_eval_cache(
     w_thresh: float = 1.0,
     max_per_bucket: int = 1024,
 ) -> list[dict[str, Any]]:
-    """Precompute GPU cache of protected historical starts (`w_i >= 1.0`) with both peak `a_ref` and `head` action."""
+    """Precompute paired `(orig, mir)` GPU cache of protected historical starts (`w_i >= 1.0`) decomposed
+    orthogonally into equivariant (`a_eq`) and anti-equivariant (`a_anti`) subspaces:
+      - `a_eq   = 0.5 * (a_orig + mirror_q1_dof(a_mir))`
+      - `a_anti = 0.5 * (a_orig - mirror_q1_dof(a_mir))`
+    Guarantees `it=0` step / peak / anti-inflation residuals are exact `0.0` (eliminating projection-subspace
+    mismatch against equivariant `static_a_ref` while staying backward-compatible with unprojected legacy pools).
+    """
     disable_tf32()
     head_actor = head_bundle.actor.eval()
     bound = float(head_actor.action_bound)
     H_a = int(head_bundle.history_length)
     cache: list[dict[str, Any]] = []
+    max_pairs = max(1, int(max_per_bucket) // 2)
+
     for bname, pool, bb, tt, w_vec in hist_entries:
         if not hasattr(pool, "_static_aref"):
             continue
-        mask = w_vec >= float(w_thresh)
-        if not bool(mask.any().item()):
-            continue
-        bb_p = bb[mask]
-        tt_p = tt[mask]
-        w_p = w_vec[mask].float()
-        n_orig = int(bb_p.numel())
-        if n_orig > max_per_bucket:
-            step = max(1, n_orig // max_per_bucket)
-            bb_p = bb_p[::step][:max_per_bucket]
-            tt_p = tt_p[::step][:max_per_bucket]
-            w_p = w_p[::step][:max_per_bucket]
-        pop_scale = float(n_orig) / float(max(int(bb_p.numel()), 1))
         dev = pool.device
+        b_tot = int(pool.state_57.shape[0])
+        is_mir2x = bool(getattr(pool, "_is_mirrored_2x", False)) and (b_tot >= 2) and (b_tot % 2 == 0)
+
+        w_f = w_vec.to(device=dev, dtype=torch.float32)
+        if is_mir2x:
+            n_orig_tr = b_tot // 2
+            partner = build_mir2x_pair_partner(bb, tt, n_orig_tr)
+            w_sym = 0.5 * (w_f + w_f[partner])
+            prot_mask = w_sym >= float(w_thresh)
+            if not bool(prot_mask.any().item()):
+                continue
+            n_orig_tot = int(prot_mask.sum().item())
+            pair_mask = (bb < n_orig_tr) & prot_mask
+            if not bool(pair_mask.any().item()):
+                pair_mask = prot_mask
+            bb_p = bb[pair_mask]
+            tt_p = tt[pair_mask]
+            w_p = w_sym[pair_mask]
+        else:
+            n_orig_tr = b_tot
+            prot_mask = w_f >= float(w_thresh)
+            if not bool(prot_mask.any().item()):
+                continue
+            n_orig_tot = int(prot_mask.sum().item())
+            bb_p = bb[prot_mask]
+            tt_p = tt[prot_mask]
+            w_p = w_f[prot_mask]
+
+        if int(bb_p.numel()) > max_pairs:
+            step = max(1, int(bb_p.numel()) // max_pairs)
+            bb_p = bb_p[::step][:max_pairs]
+            tt_p = tt_p[::step][:max_pairs]
+            w_p = w_p[::step][:max_pairs]
+        n_pairs = int(bb_p.numel())
+        pop_scale = float(n_orig_tot) / float(max(n_pairs, 1))
+
         ep_start = pool.starts[bb_p, tt_p]
         offs = torch.arange(-(H_a - 1), 1, device=dev, dtype=torch.long).unsqueeze(0)
         t_win = (tt_p.unsqueeze(1) + offs).clamp(min=ep_start.unsqueeze(1))
         b_win = bb_p.unsqueeze(1).expand(-1, H_a)
-        sw = pool.actor72[b_win, t_win].float()
-        cmd = pool.command[bb_p, tt_p].float()
-        zs = pool._pre_z_slow[bb_p, tt_p].float()  # type: ignore[attr-defined]
-        zf = pool._pre_z_fast[bb_p, tt_p].float()  # type: ignore[attr-defined]
-        ctx = torch.cat([zs, zf], dim=-1)
-        a_peak = pool._static_aref[bb_p, tt_p].float().to(dev)  # type: ignore[attr-defined]
-        a_head = head_actor({"history": sw, "command": cmd, "context": ctx}).float().clamp(-bound, bound)
+        sw_o = pool.actor72[b_win, t_win].float()
+        cmd_o = pool.command[bb_p, tt_p].float()
+        zs_o = pool._pre_z_slow[bb_p, tt_p].float()  # type: ignore[attr-defined]
+        zf_o = pool._pre_z_fast[bb_p, tt_p].float()  # type: ignore[attr-defined]
+        ctx_o = torch.cat([zs_o, zf_o], dim=-1)
+
+        sw_m = mirror_q1_actor_obs(sw_o)
+        cmd_m = mirror_q1_command(cmd_o)
+        if hasattr(pool, "_pre_z_slow_mir") and hasattr(pool, "_pre_z_fast_mir"):
+            zs_m = pool._pre_z_slow_mir[bb_p, tt_p].float()  # type: ignore[attr-defined]
+            zf_m = pool._pre_z_fast_mir[bb_p, tt_p].float()  # type: ignore[attr-defined]
+        elif is_mir2x:
+            bb_m = torch.where(bb_p < n_orig_tr, bb_p + n_orig_tr, bb_p - n_orig_tr)
+            zs_m = pool._pre_z_slow[bb_m, tt_p].float()  # type: ignore[attr-defined]
+            zf_m = pool._pre_z_fast[bb_m, tt_p].float()  # type: ignore[attr-defined]
+        else:
+            zs_m, zf_m = zs_o, zf_o
+        ctx_m = torch.cat([zs_m, zf_m], dim=-1)
+
+        # Equivariant component of static_a_ref (identical if already equivariant_projected, projects legacy pools cleanly)
+        a_peak_o = pool._static_aref[bb_p, tt_p].float().to(dev)  # type: ignore[attr-defined]
+        if is_mir2x:
+            bb_m = torch.where(bb_p < n_orig_tr, bb_p + n_orig_tr, bb_p - n_orig_tr)
+            a_peak_m = pool._static_aref[bb_m, tt_p].float().to(dev)  # type: ignore[attr-defined]
+            a_peak_eq = 0.5 * (a_peak_o + mirror_q1_dof(a_peak_m))
+        else:
+            a_peak_eq = a_peak_o
+
+        a_head_both = head_actor(
+            {
+                "history": torch.cat([sw_o, sw_m], dim=0),
+                "command": torch.cat([cmd_o, cmd_m], dim=0),
+                "context": torch.cat([ctx_o, ctx_m], dim=0),
+            }
+        ).float().clamp(-bound, bound)
+        a_head_o = a_head_both[:n_pairs]
+        a_head_m_ref = mirror_q1_dof(a_head_both[n_pairs:])
+        a_head_eq = 0.5 * (a_head_o + a_head_m_ref)
+        a_head_anti = 0.5 * (a_head_o - a_head_m_ref)
+        head_anti_mse = a_head_anti.pow(2).mean(dim=-1)
+
         cache.append(
             {
                 "name": bname,
-                "sw": sw,
-                "cmd": cmd,
-                "ctx": ctx,
+                "sw_o": sw_o,
+                "cmd_o": cmd_o,
+                "ctx_o": ctx_o,
+                "sw_m": sw_m,
+                "cmd_m": cmd_m,
+                "ctx_m": ctx_m,
                 "w": w_p.to(dev),
-                "a_peak": a_peak,
-                "a_head": a_head,
-                "n_orig": n_orig,
+                "a_peak_eq": a_peak_eq,
+                "a_head_eq": a_head_eq,
+                "head_anti_mse": head_anti_mse,
+                "n_pairs": n_pairs,
+                "n_orig": n_orig_tot,
                 "pop_scale": pop_scale,
             }
         )
@@ -4190,42 +4529,103 @@ def _eval_protected_hist_from_cache(
     cand_bundle,
     prot_cache: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Evaluate weighted anchor MSE over all protected historical starts (`w_i >= 1.0`)."""
+    """Evaluate orthogonal (equivariant step/peak + anti-equivariant anti-inflation) MSE over protected history."""
     if not prot_cache:
-        return {"n_protected_starts": 0, "weighted_step_mse_vs_head": 0.0, "weighted_cum_mse_vs_peak_aref": 0.0, "per_bucket": {}}
+        return {
+            "n_protected_starts": 0,
+            "equivariant_subspace_aligned": True,
+            "weighted_step_mse_vs_head": 0.0,
+            "weighted_cum_mse_vs_peak_aref": 0.0,
+            "weighted_anti_inflate_mse": 0.0,
+            "weighted_cur_anti_mse": 0.0,
+            "weighted_head_anti_mse": 0.0,
+            "per_bucket": {},
+        }
     disable_tf32()
     actor = cand_bundle.actor.eval()
     bound = float(actor.action_bound)
     tot_w = 0.0
     tot_step_num = 0.0
     tot_cum_num = 0.0
+    tot_cur_anti_num = 0.0
+    tot_head_anti_num = 0.0
     tot_n = 0
     per_b: dict[str, Any] = {}
     for item in prot_cache:
-        a_cur = actor({"history": item["sw"], "command": item["cmd"], "context": item["ctx"]}).float().clamp(-bound, bound)
+        n_p = int(item["sw_o"].shape[0])
+        a_both = actor(
+            {
+                "history": torch.cat([item["sw_o"], item["sw_m"]], dim=0),
+                "command": torch.cat([item["cmd_o"], item["cmd_m"]], dim=0),
+                "context": torch.cat([item["ctx_o"], item["ctx_m"]], dim=0),
+            }
+        ).float().clamp(-bound, bound)
+        a_cur_o = a_both[:n_p]
+        a_cur_m_ref = mirror_q1_dof(a_both[n_p:])
+        a_cur_eq = 0.5 * (a_cur_o + a_cur_m_ref)
+        a_cur_anti = 0.5 * (a_cur_o - a_cur_m_ref)
+
         w = item["w"]
-        mse_head = (a_cur - item["a_head"]).pow(2).mean(dim=-1)
-        mse_peak = (a_cur - item["a_peak"]).pow(2).mean(dim=-1)
+        mse_step_eq = (a_cur_eq - item["a_head_eq"]).pow(2).mean(dim=-1)
+        mse_peak_eq = (a_cur_eq - item["a_peak_eq"]).pow(2).mean(dim=-1)
+        mse_cur_anti = a_cur_anti.pow(2).mean(dim=-1)
+        mse_head_anti = item["head_anti_mse"]
+
         ws = float(w.sum().item())
-        s_num = float((mse_head * w).sum().item())
-        c_num = float((mse_peak * w).sum().item())
+        s_num = float((mse_step_eq * w).sum().item())
+        c_num = float((mse_peak_eq * w).sum().item())
+        ca_num = float((mse_cur_anti * w).sum().item())
+        ha_num = float((mse_head_anti * w).sum().item())
         ps = float(item.get("pop_scale", 1.0))
+
         tot_w += ws * ps
         tot_step_num += s_num * ps
         tot_cum_num += c_num * ps
-        tot_n += int(item.get("n_orig", int(w.numel())))
+        tot_cur_anti_num += ca_num * ps
+        tot_head_anti_num += ha_num * ps
+        tot_n += int(item.get("n_orig", 2 * n_p))
+
+        cur_a_b = ca_num / max(ws, 1e-8)
+        head_a_b = ha_num / max(ws, 1e-8)
         per_b[item["name"]] = {
-            "n": int(w.numel()),
-            "n_orig": int(item.get("n_orig", int(w.numel()))),
+            "n_pairs": n_p,
+            "n_orig": int(item.get("n_orig", 2 * n_p)),
             "step_mse": round(s_num / max(ws, 1e-8), 7),
             "cum_mse": round(c_num / max(ws, 1e-8), 7),
+            "cur_anti_mse": round(cur_a_b, 7),
+            "head_anti_mse": round(head_a_b, 7),
+            "anti_inflate_mse": round(max(0.0, cur_a_b - head_a_b), 7),
         }
+    w_cur_anti = tot_cur_anti_num / max(tot_w, 1e-8)
+    w_head_anti = tot_head_anti_num / max(tot_w, 1e-8)
     return {
         "n_protected_starts": tot_n,
+        "equivariant_subspace_aligned": True,
         "weighted_step_mse_vs_head": round(tot_step_num / max(tot_w, 1e-8), 7),
         "weighted_cum_mse_vs_peak_aref": round(tot_cum_num / max(tot_w, 1e-8), 7),
+        "weighted_anti_inflate_mse": round(max(0.0, w_cur_anti - w_head_anti), 7),
+        "weighted_cur_anti_mse": round(w_cur_anti, 7),
+        "weighted_head_anti_mse": round(w_head_anti, 7),
         "per_bucket": per_b,
     }
+
+
+def _pool_orig_traj_ids_and_partner(
+    pool: ExperiencePool,
+    bb: torch.Tensor,
+    tt: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return `(orig_traj_ids, pair_partner)` for valid starts `(bb, tt)` of a pool.
+
+    For 2x mirrored pools (`_is_mirrored_2x == True`, even B):
+      - `orig_traj_ids = bb % (B // 2)` so cross-trajectory k-NN excludes BOTH self and self-mirror.
+      - `pair_partner` maps every `(orig, mir)` twin to its exact counterpart for symmetric weighting.
+    """
+    b_tot = int(pool.state_57.shape[0])
+    if getattr(pool, "_is_mirrored_2x", False) and b_tot >= 2 and (b_tot % 2 == 0):
+        n_orig = b_tot // 2
+        return (bb.long() % n_orig), build_mir2x_pair_partner(bb, tt, n_orig)
+    return bb.long(), torch.arange(int(bb.numel()), dtype=torch.long, device=bb.device)
 
 
 def train_and_select_task(
@@ -4311,6 +4711,23 @@ def train_and_select_task(
         device=device,
         require_aref=True,
     )
+    # Transparently upgrade legacy unprojected old6_gt/old6_rts sidecars to true-forward equivariant M0 a_ref
+    # persisted once in `.shared_base_cache/static_aref_eqv1_*.pt` (zero mutation to registry JSON).
+    m0_policy_id = str(registry.get("m0_policy_id", DEFAULT_M0_POLICY_ID))
+    for _src_pt, _pool in ((old6_gt_pt, old6_gt_pool), (old6_rts_pt, old6_rts_pool)):
+        if not bool(getattr(_pool, "_static_aref_equivariant", False)):
+            _eq_pt, _ = get_or_build_shared_old6_aref(
+                _src_pt,
+                m0_ckpt,
+                m0_policy_id,
+                cache_dir=shared_cache_dir,
+                device=device,
+            )
+            _eq_payload = torch.load(_eq_pt, map_location="cpu", weights_only=False)
+            _pool._static_aref = _eq_payload["a_ref"].to(device=device, dtype=torch.float32)  # type: ignore[attr-defined]
+            _pool._static_aref_valid = _eq_payload["aref_valid"].to(device=device, dtype=torch.bool)  # type: ignore[attr-defined]
+            _pool._static_aref_equivariant = bool(_eq_payload.get("equivariant_projected", True))  # type: ignore[attr-defined]
+            del _eq_payload
     old6_gt_val_pool = load_pool_with_optional_static_aref(
         Path(sim_anc["old6_gt"]["val_pt_path"]), provenance=PROVENANCE_SIM_GT, device=device
     )
@@ -4343,6 +4760,7 @@ def train_and_select_task(
     old6_rts_wm_pool._is_mirrored_2x = True  # type: ignore[attr-defined]
 
     nominal_pools: list[tuple[str, ExperiencePool, float]] = []
+    nominal_val_pools: dict[str, ExperiencePool] = {}
     hist_real_pools: list[tuple[str, ExperiencePool, float]] = []
     wm_pool_specs: list[tuple[ExperiencePool, float]] = [
         (old6_gt_wm_pool, weights["w_old6_gt"]),
@@ -4366,6 +4784,8 @@ def train_and_select_task(
                 Path(binfo["train_mir2x_pt"]), bucket_weight=ent["weight"], device=device, require_aref=True
             )
             nominal_pools.append((bname, ep, ent["weight"]))
+            if binfo.get("val_pt") and Path(binfo["val_pt"]).is_file():
+                nominal_val_pools[bname] = load_pool_with_optional_static_aref(Path(binfo["val_pt"]), device=device)
             wm_pool_specs.append((ep, ent["weight"]))
             anchored_eval_specs.append((bname, ep, ent["weight"]))
             base_anchor_names.append(bname)
@@ -4414,26 +4834,31 @@ def train_and_select_task(
         bb_new_pre, tt_new_pre = active_train_pool.valid_bptt_starts(16, respect_valid=True)
         z_new_pre = active_train_pool._pre_z_slow[bb_new_pre, tt_new_pre]  # type: ignore[attr-defined]
         c_new_pre = active_train_pool.command[bb_new_pre, tt_new_pre]
+        tr_new_pre, partner_new_pre = _pool_orig_traj_ids_and_partner(active_train_pool, bb_new_pre, tt_new_pre)
         hist_slices_pre: list[tuple[str, ExperiencePool, int, int]] = []
-        z_hp, c_hp = [], []
+        z_hp, c_hp, partner_hp = [], [], []
         h_off_pre = 0
         for bname, ep, _ in hist_real_pools:
             bb_h, tt_h = ep.valid_bptt_starts(16, respect_valid=True)
             nh = int(bb_h.numel())
             if nh == 0:
                 continue
+            _, ph = _pool_orig_traj_ids_and_partner(ep, bb_h, tt_h)
             z_hp.append(ep._pre_z_slow[bb_h, tt_h])  # type: ignore[attr-defined]
             c_hp.append(ep.command[bb_h, tt_h])
+            partner_hp.append(ph + h_off_pre)
             hist_slices_pre.append((bname, ep, h_off_pre, h_off_pre + nh))
             h_off_pre += nh
         cov_pre = compute_self_calibrated_coverage_and_ratios(
             z_new=z_new_pre,
             c_new=c_new_pre,
-            traj_new=bb_new_pre.long(),
+            traj_new=tr_new_pre,
             time_new=tt_new_pre.long(),
             stats=base_whitening,
             z_hist=torch.cat(z_hp, dim=0) if z_hp else None,
             c_hist=torch.cat(c_hp, dim=0) if c_hp else None,
+            new_pair_partner=partner_new_pre,
+            hist_pair_partner=torch.cat(partner_hp, dim=0) if partner_hp else None,
             k=16,
         )
         p_base_w = float(cov_pre["P_base"])
@@ -4665,38 +5090,38 @@ def train_and_select_task(
         bb_new, tt_new = active_train_pool.valid_bptt_starts(16, respect_valid=True)
         z_new = active_train_pool._pre_z_slow[bb_new, tt_new]  # type: ignore[attr-defined]
         c_new = active_train_pool.command[bb_new, tt_new]
+        tr_new, partner_new = _pool_orig_traj_ids_and_partner(active_train_pool, bb_new, tt_new)
 
         # Stack all historical real batches preserving exact slice offsets for per-batch specs & peak a_ref protection
         hist_slices: list[tuple[str, ExperiencePool, torch.Tensor, torch.Tensor, int, int]] = []
-        z_h_parts, c_h_parts, tr_h_parts, ti_h_parts = [], [], [], []
+        z_h_parts, c_h_parts, partner_h_parts = [], [], []
         h_off = 0
-        h_traj_off = int(active_train_pool.state_57.shape[0]) + 1
         for bname, ep, _ in hist_real_pools:
             bb_h, tt_h = ep.valid_bptt_starts(16, respect_valid=True)
             nh = int(bb_h.numel())
             if nh == 0:
                 continue
+            _, ph = _pool_orig_traj_ids_and_partner(ep, bb_h, tt_h)
             z_h_parts.append(ep._pre_z_slow[bb_h, tt_h])  # type: ignore[attr-defined]
             c_h_parts.append(ep.command[bb_h, tt_h])
-            tr_h_parts.append(bb_h.long() + h_traj_off)
-            ti_h_parts.append(tt_h.long())
+            partner_h_parts.append(ph + h_off)
             hist_slices.append((bname, ep, bb_h, tt_h, h_off, h_off + nh))
             h_off += nh
-            h_traj_off += int(ep.state_57.shape[0]) + 1
 
         z_hist_all = torch.cat(z_h_parts, dim=0) if z_h_parts else None
         c_hist_all = torch.cat(c_h_parts, dim=0) if c_h_parts else None
-        tr_hist_all = torch.cat(tr_h_parts, dim=0) if tr_h_parts else None
-        ti_hist_all = torch.cat(ti_h_parts, dim=0) if ti_h_parts else None
+        partner_hist_all = torch.cat(partner_h_parts, dim=0) if partner_h_parts else None
 
         cov = compute_self_calibrated_coverage_and_ratios(
             z_new=z_new,
             c_new=c_new,
-            traj_new=bb_new.long(),
+            traj_new=tr_new,
             time_new=tt_new.long(),
             stats=base_whitening,
             z_hist=z_hist_all,
             c_hist=c_hist_all,
+            new_pair_partner=partner_new,
+            hist_pair_partner=partner_hist_all,
             k=16,
         )
 
@@ -4713,20 +5138,19 @@ def train_and_select_task(
             w_rts_s = 0.50 * p_base
             w_nom_each = 0.0
 
-        # Constant-stiffness additive anchor objective (ZERO w_i double-squaring, ZERO <1.0 r_prot dilution!):
-        #   When protected history exists (`V_prot > 0`):
-        #     - 50% of anchor_batch samples Base (`old6_gt/rts/nom`) with anchor_weights = 4.0
-        #     - 50% of anchor_batch samples Protected History proportional to `(1 - p_overlap_i) * v_i`
-        #       with constant anchor_weights = 4.0
-        #   => `(per_s_mse * mb_anc_w).mean() = 2.0 * E_base[MSE] + 2.0 * E_prot[MSE]`,
-        #   giving every protected historical region full 2.0 restoring stiffness regardless of 1..15+ clusters!
+        # Normalized total anchor stiffness = 2.0 (matching original `ppo_wm.py` anchor_weight=2.0):
+        #   `((P_base * E_base[MSE] + P_prot * E_prot[MSE]) / (P_base + P_prot)) * 2.0`
+        #   - Base (`old6_gt/rts/nom`) occupies `P_base / (P_base + P_prot)` of anchor_batch with `w = 2.0`
+        #   - Protected History occupies `P_prot / (P_base + P_prot)` of anchor_batch proportional to
+        #     `(1 - p_overlap_i) * v_i` with `w = 2.0`
         has_prot_anc = bool(
             p_prot > 1e-6
             and float(cov["V_prot"]) > 1e-6
             and any(hasattr(ep, "_static_aref") for _, ep, *_ in hist_slices)
         )
-        base_anc_slot_w = 0.5 if has_prot_anc else 1.0
-        base_anc_val = 4.0 if has_prot_anc else 2.0
+        anc_denom = max(p_base + p_prot, 1e-6) if has_prot_anc else max(p_base, 1e-6)
+        base_anc_slot_w = (p_base / anc_denom) if has_prot_anc else 1.0
+        base_anc_val = 2.0
         base_anc_scale = base_anc_slot_w / max(p_base, 1e-6)
 
         start_specs.append(WeightedStartPoolSpec("old6_gt", old6_gt_pool, w_gt_s, anchor_weights=2.0))
@@ -4816,14 +5240,15 @@ def train_and_select_task(
             }
 
         if has_prot_anc and tot_pr_hist > 1e-6:
+            prot_anc_slot_w = p_prot / anc_denom
             for bname, ep, bb_h, tt_h, pr_mass, pr_sum in hist_anc_parts:
                 anchor_specs.append(
                     WeightedStartPoolSpec(
                         f"anc_prot:{bname}",
                         ep,
-                        0.5 * (pr_sum / tot_pr_hist),
+                        prot_anc_slot_w * (pr_sum / tot_pr_hist),
                         sample_probs=pr_mass,
-                        anchor_weights=4.0,
+                        anchor_weights=2.0,
                         bb=bb_h,
                         tt=tt_h,
                     )
@@ -4846,7 +5271,8 @@ def train_and_select_task(
             "P_base": round(p_base, 4),
             "P_prot": round(p_prot, 4),
             "P_act": round(p_act, 4),
-            "prot_anchor_effective_stiffness": 2.0 if has_prot_anc else 0.0,
+            "total_anchor_effective_stiffness": 2.0,
+            "prot_anchor_effective_stiffness": round(2.0 * (p_prot / anc_denom), 4) if has_prot_anc else 0.0,
             "wm100_mixture": wm_mixture_summary,
             "per_hist_batch": per_batch_cov,
         }
@@ -4921,6 +5347,12 @@ def train_and_select_task(
     if head_step_anchor_cache:
         attach_wm_ctx_to_head_anchor_cache(head_step_anchor_cache, wm_bundle_in_mem)
     knee_sym_eval_cache = precompute_lr_knee_symmetry_cache(m0_ref, wm_bundle_in_mem, active_val_pool)
+    wb_base_sym_cache = precompute_whole_body_symmetry_cache(wm_bundle_in_mem, old6_gt_val_pool, max_starts=1024)
+    wb_nom_sym_cache = (
+        precompute_whole_body_symmetry_cache(wm_bundle_in_mem, next(iter(nominal_val_pools.values())), max_starts=1024)
+        if nominal_val_pools
+        else None
+    )
     reusable_wm_env = build_reusable_wm_imagination_env(wm_bundle_in_mem, rep, tmp_env)
     active_val_imag_cache = precompute_wm_imagination_cache(wm_bundle_in_mem, active_val_pool, max_starts=1024)
     hist_val_imag_caches: dict[str, dict[str, Any]] = {}
@@ -4943,6 +5375,8 @@ def train_and_select_task(
         )
         prot_hist_stats = _eval_protected_hist_from_cache(b_cur, prot_hist_eval_cache) if prot_hist_eval_cache else {}
         knee_sym = eval_lr_knee_symmetry_from_cache(b_cur, knee_sym_eval_cache)
+        wb_base_sym = eval_whole_body_symmetry_from_cache(b_cur, wb_base_sym_cache)
+        wb_nom_sym = eval_whole_body_symmetry_from_cache(b_cur, wb_nom_sym_cache) if wb_nom_sym_cache is not None else None
 
         cand_rec: dict[str, Any] = {
             "tag": tag,
@@ -4958,6 +5392,8 @@ def train_and_select_task(
             "active_holdout_imag": None,
             "hist_holdout_imag": {},
             "active_lr_knee_sym": knee_sym,
+            "base_whole_body_sym": wb_base_sym,
+            "nominal_whole_body_sym": wb_nom_sym,
         }
         t1_check = evaluate_tier1_gate(
             cand_rec,
@@ -5030,6 +5466,8 @@ def train_and_select_task(
         prot_hist_eval_cache,
         static_anchor_eval_cache,
         knee_sym_eval_cache,
+        wb_base_sym_cache,
+        wb_nom_sym_cache,
         active_val_imag_cache,
         hist_val_imag_caches,
         reusable_wm_env,
@@ -5212,6 +5650,350 @@ def train_and_select_task(
     return summary
 
 
+def _cleanup_ungraduated_task_artifacts(
+    work_dir: Path,
+    task_name: str,
+    *,
+    registry: dict[str, Any] | None = None,
+    policy_id_target: str | None = None,
+    remove_pool_files: bool = True,
+) -> dict[str, list[str]]:
+    """Remove ungraduated artifacts for `task_name` while preserving `reports/*_FAILED.json` and graduated models."""
+    work_dir = Path(work_dir).resolve()
+    removed: list[str] = []
+    skipped_protected: list[str] = []
+
+    protected_pids: set[str] = set()
+    if registry:
+        base_pid = str((registry.get("base_model") or {}).get("policy_id") or "")
+        head_pid = str((registry.get("head_model") or {}).get("policy_id") or "")
+        if base_pid:
+            protected_pids.add(base_pid)
+        if head_pid:
+            protected_pids.add(head_pid)
+        for b in (registry.get("buckets") or {}).values():
+            if b.get("role") in ("graduated", "nominal_anchor"):
+                gpid = str(b.get("graduated_policy_id") or "")
+                if gpid:
+                    protected_pids.add(gpid)
+
+    if remove_pool_files:
+        pools_dir = work_dir / "pools"
+        if pools_dir.is_dir():
+            for p in sorted(pools_dir.glob(f"real_{task_name}_*")):
+                if p.is_file() or p.is_symlink():
+                    p.unlink(missing_ok=True)
+                    removed.append(str(p))
+
+    inc_dir = work_dir / "incoming" / task_name
+    if inc_dir.is_dir():
+        shutil.rmtree(inc_dir, ignore_errors=True)
+        removed.append(str(inc_dir))
+
+    for rdir in sorted(work_dir.glob(f"round*_{task_name}")):
+        if rdir.is_dir():
+            shutil.rmtree(rdir, ignore_errors=True)
+            removed.append(str(rdir))
+
+    pid = str(policy_id_target or "").strip()
+    if pid:
+        if pid in protected_pids:
+            skipped_protected.append(pid)
+        else:
+            exp_dir = work_dir / "onnx_exports" / pid
+            if exp_dir.is_dir():
+                shutil.rmtree(exp_dir, ignore_errors=True)
+                removed.append(str(exp_dir))
+            ckpt_p = work_dir / "checkpoints" / f"{pid}.pt"
+            if ckpt_p.is_file() or ckpt_p.is_symlink():
+                ckpt_p.unlink(missing_ok=True)
+                removed.append(str(ckpt_p))
+
+    return {"removed": removed, "skipped_protected_policies": skipped_protected}
+
+
+def discard_task_bucket(
+    registry_path: Path,
+    *,
+    task_name: str,
+    model_policy_id: str | None = None,
+) -> dict[str, Any]:
+    """Cleanly discard an ungraduated `active` task bucket and its pre-exported artifacts (Studio「作废」)."""
+    registry_path = Path(registry_path).resolve()
+    work_dir = registry_path.parent
+    if not registry_path.is_file():
+        cleaned = _cleanup_ungraduated_task_artifacts(
+            work_dir, task_name, registry=None, policy_id_target=model_policy_id, remove_pool_files=True
+        )
+        return {
+            "ok": True,
+            "task_name": task_name,
+            "status": "registry_missing_cleaned_artifacts_only",
+            "cleaned": cleaned,
+        }
+
+    registry = load_registry(registry_path)
+    buckets = registry.get("buckets", {})
+    existing = buckets.get(task_name)
+    if existing is not None and str(existing.get("role")) in ("graduated", "nominal_anchor"):
+        return {
+            "ok": False,
+            "task_name": task_name,
+            "reason": "cannot_discard_graduated_or_nominal_bucket",
+            "role": str(existing.get("role")),
+        }
+
+    removed_from_registry = False
+    if existing is not None:
+        buckets.pop(task_name, None)
+        removed_from_registry = True
+        registry.setdefault("history", []).append({
+            "event": "discard",
+            "utc": _utc_now(),
+            "task_name": task_name,
+            "policy_id_target": str(model_policy_id or ""),
+        })
+        save_registry(registry_path, registry)
+
+    cleaned = _cleanup_ungraduated_task_artifacts(
+        work_dir,
+        task_name,
+        registry=registry,
+        policy_id_target=model_policy_id,
+        remove_pool_files=True,
+    )
+    return {
+        "ok": True,
+        "task_name": task_name,
+        "removed_from_registry": removed_from_registry,
+        "cleaned": cleaned,
+    }
+
+
+def seed_continual_workspace_from_registry(
+    *,
+    target_work_dir: Path,
+    source_registry_path: Path,
+    mode: str = "task_free",
+    target_head_ckpt: Path | None = None,
+    target_head_policy_id: str | None = None,
+    include_roles: tuple[str, ...] = ("nominal_anchor", "graduated"),
+    recompute_aref_with_head: bool = True,
+    shared_cache_dir: Path | None = None,
+    device: str = "auto",
+) -> dict[str, Any]:
+    """Generic workspace seeder: import clean historical pools (`nominal_anchor` + `graduated`) from a source
+    continual registry into `target_work_dir`, recomputing bilateral-equivariant `static_a_ref`, `baseline_wm_h24`,
+    and symmetric `orth_cmd_max_v2` `base_whitening_stats` with zero task-specific rules.
+    """
+    target_work_dir = Path(target_work_dir).resolve()
+    source_registry_path = Path(source_registry_path).resolve()
+    src_reg = load_registry(source_registry_path)
+
+    eff_device = ("cuda:0" if torch.cuda.is_available() else "cpu") if device == "auto" else device
+    sim_anc = src_reg["sim_anchors"]
+    src_base = src_reg["base_model"]
+    src_head = src_reg["head_model"]
+
+    head_ckpt_src = Path(target_head_ckpt).resolve() if target_head_ckpt is not None else Path(src_head["ckpt_path"]).resolve()
+    if not head_ckpt_src.is_file():
+        raise FileNotFoundError(f"Seed head checkpoint missing: {head_ckpt_src}")
+    head_pid = str(target_head_policy_id or src_head["policy_id"])
+    head_round = int(src_head.get("round_idx", src_reg.get("round_idx", 0)))
+
+    # 1. Initialize fresh target workspace reusing base sim anchors & shared cache
+    extra_lineage = {
+        str(pid): str(Path(p).resolve())
+        for pid, p in (src_reg.get("policy_lineage") or {}).items()
+        if Path(p).is_file()
+    }
+    reg = init_registry(
+        work_dir=target_work_dir,
+        m0_ckpt=Path(src_base["ckpt_path"]),
+        m0_policy_id=str(src_base["policy_id"]),
+        old6_gt_pt=Path(sim_anc["old6_gt"]["pt_path"]),
+        old6_rts_pt=Path(sim_anc["old6_rts"]["pt_path"]),
+        old6_gt_val_pt=Path(sim_anc["old6_gt"]["val_pt_path"]),
+        old6_rts_val_pt=Path(sim_anc["old6_rts"]["val_pt_path"]),
+        jvp_bank_pt=Path(sim_anc["jvp_bank_pt"]),
+        extra_policy_lineage=extra_lineage,
+        compute_sim_aref=True,
+        mode=mode,
+        shared_cache_dir=shared_cache_dir,
+        device=eff_device,
+    )
+    reg_path = target_work_dir / "continual_registry.json"
+
+    # 2. Copy head checkpoint into target workspace & preserve policy round lineage
+    dst_head_ckpt = target_work_dir / "checkpoints" / f"{head_pid}.pt"
+    if dst_head_ckpt.resolve() != head_ckpt_src.resolve():
+        shutil.copy2(head_ckpt_src, dst_head_ckpt)
+    head_sha = sha256_file(dst_head_ckpt)
+
+    policy_round_map: dict[str, int] = {str(src_base["policy_id"]): 0}
+    for ev in src_reg.get("history") or []:
+        if ev.get("event") == "graduate" and ev.get("policy_id") and ev.get("round_idx") is not None:
+            policy_round_map[str(ev["policy_id"])] = int(ev["round_idx"])
+    for b in (src_reg.get("buckets") or {}).values():
+        if b.get("graduated_policy_id") and b.get("graduated_round_idx") is not None:
+            policy_round_map[str(b["graduated_policy_id"])] = int(b["graduated_round_idx"])
+    policy_round_map[head_pid] = head_round
+
+    reg["round_idx"] = head_round
+    reg["head_model"] = {
+        "policy_id": head_pid,
+        "ckpt_path": str(dst_head_ckpt),
+        "ckpt_sha256": head_sha,
+        "round_idx": head_round,
+        "graduated_from_task": src_head.get("graduated_from_task"),
+        "created_utc": _utc_now(),
+    }
+    reg["policy_lineage"][head_pid] = str(dst_head_ckpt)
+    reg["policy_round_map"] = policy_round_map
+
+    # 3. Load head & M_0 bundles once on GPU/CPU to recompute equivariant static_a_ref & WM H24 baselines
+    disable_tf32()
+    head_bundle = load_checkpoint_bundle(dst_head_ckpt, device=eff_device)
+    m0_bundle = load_checkpoint_bundle(Path(reg["base_model"]["ckpt_path"]), device=eff_device)
+    _, rep = _build_tmp_env_and_rep(head_bundle, device=eff_device)
+
+    pools_dir = target_work_dir / "pools"
+    imported_summary: dict[str, Any] = {}
+    nominal_pool_loaded: ExperiencePool | None = None
+
+    src_buckets = src_reg.get("buckets") or {}
+    ordered_names = sorted(
+        (k for k, v in src_buckets.items() if str(v.get("role")) in include_roles),
+        key=lambda k: (
+            0 if str(src_buckets[k].get("role")) == "nominal_anchor" else 1,
+            int(src_buckets[k].get("graduated_round_idx") or 0),
+            k,
+        ),
+    )
+
+    for bname in ordered_names:
+        sb = copy.deepcopy(src_buckets[bname])
+        role = str(sb["role"])
+        src_mir = Path(sb["train_mir2x_pt"])
+        if not src_mir.is_file():
+            raise FileNotFoundError(f"Seed bucket {bname!r} train_mir2x_pt missing: {src_mir}")
+
+        dst_mir = pools_dir / f"real_{bname}_train_mir2x.pt"
+        shutil.copy2(src_mir, dst_mir)
+        sb["train_mir2x_pt"] = str(dst_mir)
+
+        if sb.get("train_raw_pt") and Path(sb["train_raw_pt"]).is_file():
+            dst_raw = pools_dir / f"real_{bname}_train_raw.pt"
+            shutil.copy2(Path(sb["train_raw_pt"]), dst_raw)
+            sb["train_raw_pt"] = str(dst_raw)
+        else:
+            sb["train_raw_pt"] = None
+
+        dst_val: Path | None = None
+        if sb.get("val_pt") and Path(sb["val_pt"]).is_file():
+            dst_val = pools_dir / f"real_{bname}_val.pt"
+            shutil.copy2(Path(sb["val_pt"]), dst_val)
+            sb["val_pt"] = str(dst_val)
+        else:
+            sb["val_pt"] = None
+
+        # Recompute bilateral-equivariant static_a_ref using head_bundle (or preserve if disabled)
+        if recompute_aref_with_head:
+            aref_meta = persist_static_aref_into_pool_pt(
+                dst_mir,
+                head_bundle,
+                ckpt_label=f"SEED_R{head_round}_{head_pid}",
+                ckpt_path=dst_head_ckpt,
+                min_age=16,
+                device=eff_device,
+            )
+            sb["static_aref_embedded"] = True
+            sb["static_aref_meta"] = aref_meta
+
+        # Pre-extract z_slow & command summary using head_bundle for audit transparency
+        ep_train = load_pool_with_optional_static_aref(dst_mir, device=eff_device, require_aref=True)
+        preextract_pool_latents(ep_train, head_bundle.history_encoder, head_bundle.fast_encoder, min_age=16, include_mirror=True)
+        bb_t, tt_t = ep_train.valid_bptt_starts(16, respect_valid=True)
+        cmd_t = ep_train.command[bb_t, tt_t].float()
+        zs_t = ep_train._pre_z_slow[bb_t, tt_t].float()  # type: ignore[attr-defined]
+        if role == "nominal_anchor" and nominal_pool_loaded is None:
+            nominal_pool_loaded = ep_train
+
+        if dst_val is not None and dst_val.is_file():
+            ep_val = load_pool_with_optional_static_aref(dst_val, device=eff_device)
+            wm_base = eval_wm_open_loop_metrics(head_bundle, rep, ep_val)
+            sb["baseline_wm_h24"] = {
+                "lin_vel": float(wm_base["h24"]["lin_vel"]),
+                "pitch_deg_cum_rmse": float(wm_base["h24"]["pitch_deg_cum_rmse"]),
+            }
+
+        sb["train_mir2x_sha256_short"] = sha256_short(dst_mir)
+        sb["seeded_from_registry"] = str(source_registry_path)
+        sb["updated_utc"] = _utc_now()
+        sb.pop("pending_coverage_overlap_pt", None)
+        sb.pop("pending_wm_h24_baseline", None)
+        reg["buckets"][bname] = sb
+        imported_summary[bname] = {
+            "role": role,
+            "graduated_round_idx": sb.get("graduated_round_idx"),
+            "n_train_sessions": sb.get("n_train_sessions"),
+            "n_val_sessions": sb.get("n_val_sessions"),
+            "n_valid_bptt_starts": int(bb_t.numel()),
+            "equivariant_aref": bool((sb.get("static_aref_meta") or {}).get("equivariant_projected", False)),
+            "z_slow_norm_mean": round(float(zs_t.norm(dim=-1).mean().item()), 4) if int(zs_t.numel()) > 0 else 0.0,
+            "cmd_abs_max": [round(float(x), 3) for x in cmd_t.abs().amax(dim=0).cpu().tolist()] if int(cmd_t.numel()) > 0 else [0.0, 0.0, 0.0],
+            "baseline_wm_h24": sb.get("baseline_wm_h24"),
+        }
+
+    # 4. Fit symmetric orth_cmd_max_v2 base_whitening_stats on Old-6 + imported nominal_anchor
+    old6_gt_pool = load_pool_with_optional_static_aref(
+        Path(reg["sim_anchors"]["old6_gt"]["pt_path"]),
+        provenance=PROVENANCE_SIM_GT,
+        aref_sidecar_path=Path(reg["sim_anchors"]["old6_gt"]["aref_path"]) if reg["sim_anchors"]["old6_gt"].get("aref_path") else None,
+        device=eff_device,
+    )
+    old6_rts_pool = load_pool_with_optional_static_aref(
+        Path(reg["sim_anchors"]["old6_rts"]["pt_path"]),
+        provenance=PROVENANCE_REAL_EST,
+        aref_sidecar_path=Path(reg["sim_anchors"]["old6_rts"]["aref_path"]) if reg["sim_anchors"]["old6_rts"].get("aref_path") else None,
+        device=eff_device,
+    )
+    if nominal_pool_loaded is not None:
+        # Clear head-extracted latents so fit_and_persist_base_whitening_stats extracts clean M_0 base latents!
+        for attr in ("_pre_z_slow", "_pre_z_fast", "_pre_z_slow_mir", "_pre_z_fast_mir"):
+            if hasattr(nominal_pool_loaded, attr):
+                delattr(nominal_pool_loaded, attr)
+    whitening = fit_and_persist_base_whitening_stats(
+        reg,
+        reg_path,
+        m0_bundle,
+        old6_gt_pool,
+        old6_rts_pool,
+        nominal_pool_loaded,
+        device=eff_device,
+    )
+    reg["history"].append({
+        "event": "seed_workspace",
+        "utc": _utc_now(),
+        "source_registry": str(source_registry_path),
+        "head_policy_id": head_pid,
+        "round_idx": head_round,
+        "imported_buckets": list(imported_summary.keys()),
+    })
+    save_registry(reg_path, reg)
+
+    return {
+        "ok": True,
+        "registry_path": str(reg_path),
+        "mode": reg["mode"],
+        "round_idx": reg["round_idx"],
+        "head_model": reg["head_model"],
+        "policy_round_map": reg["policy_round_map"],
+        "imported_buckets": imported_summary,
+        "base_whitening_stats": whitening.to_dict(),
+    }
+
+
 def ingest_and_train_task(
     *,
     work_dir: Path,
@@ -5232,7 +6014,14 @@ def ingest_and_train_task(
     shared_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Single stateless GPU process chaining optional `init` -> optional `nominal_anchor` ingest ->
-    explicit `base_model` verification -> `ingest_npz` -> `train_and_select` (exits with 0 MiB VRAM!).
+    explicit `base_model` verification -> transactional `ingest_npz` + `train_and_select` (exits with 0 MiB VRAM!).
+
+    Transactional rollback guarantee:
+      - Snapshots `continual_registry.json` immediately before active-task ingest.
+      - If `train_and_select` returns `ok == False` OR any exception occurs during active ingest/training,
+        `finally` restores the pre-run `continual_registry.json` snapshot and deletes ungraduated
+        `pools/real_<task>_*`, `round*_<task>/`, `incoming/<task>/`, and pre-exported `onnx_exports/<target>/`
+        (while preserving `reports/*_FAILED.json` for post-mortem diagnosis).
     """
     t_all0 = time.time()
     work_dir = Path(work_dir).resolve()
@@ -5269,21 +6058,29 @@ def ingest_and_train_task(
         reg_obj = load_registry(reg_path)
         init_res = {"initialized": False, "status": "already_initialized", "wall_s": 0.0}
 
-    # Explicitly align registry head_model to UI-selected base_model_ckpt when provided
+    # Explicitly align registry head_model to UI-selected base_model_ckpt when provided,
+    # resolving its historical round_idx so rollback base models only activate graduated buckets <= base_model_round!
     base_model_switched = False
     if base_ckpt_resolved is not None:
         cur_head_ckpt = Path(reg_obj["head_model"]["ckpt_path"]).resolve()
         cur_head_sha = str(reg_obj["head_model"].get("ckpt_sha256") or "")
         req_sha = sha256_file(base_ckpt_resolved)
+        req_pid = str(base_model_policy_id or base_ckpt_resolved.stem)
         if base_model_policy_id:
             reg_obj["policy_lineage"][str(base_model_policy_id)] = str(base_ckpt_resolved)
+        resolved_round = _resolve_policy_round_idx(reg_obj, req_pid, base_ckpt_resolved, req_sha)
         if cur_head_ckpt != base_ckpt_resolved and (not cur_head_sha or cur_head_sha != req_sha):
-            reg_obj["head_model"] = {
-                "policy_id": str(base_model_policy_id or base_ckpt_resolved.stem),
+            new_head: dict[str, Any] = {
+                "policy_id": req_pid,
                 "ckpt_path": str(base_ckpt_resolved),
                 "ckpt_sha256": req_sha,
             }
+            if resolved_round is not None:
+                new_head["round_idx"] = int(resolved_round)
+            reg_obj["head_model"] = new_head
             base_model_switched = True
+        elif resolved_round is not None and reg_obj["head_model"].get("round_idx") is None:
+            reg_obj["head_model"]["round_idx"] = int(resolved_round)
         save_registry(reg_path, reg_obj)
 
     nom_res: dict[str, Any] | None = None
@@ -5305,44 +6102,66 @@ def ingest_and_train_task(
         )
         t_nom = round(time.time() - tn0, 2)
 
-    ti1 = time.time()
-    ing_res = ingest_npz_task(
-        registry_path=reg_path,
-        task_name=task_name,
-        npz_dir=Path(npz_dir),
-        role="active",
-        register_policies=eff_reg_policies,
-        onnx_policy_dirs=onnx_policy_dirs,
-        device="auto",
-        shuf_drop_min=shuf_drop_min,
-    )
-    t_ing = round(time.time() - ti1, 2)
+    # Atomic transaction snapshot taken right before active-task ingest
+    reg_snapshot = copy.deepcopy(load_registry(reg_path))
+    had_prior_bucket = task_name in (reg_snapshot.get("buckets") or {})
+    expected_policy_id = model_policy_id or f"q1_fleet_v3_real_r{int(reg_snapshot['round_idx']) + 1}_{task_name}"
+    tx_succeeded = False
+    train_res: dict[str, Any] | None = None
 
-    train_res = train_and_select_task(
-        registry_path=reg_path,
-        task_name=task_name,
-        model_policy_id=model_policy_id,
-        auto_graduate=auto_graduate,
-        seeds=seeds,
-        n_workers=n_workers,
-    )
-    train_res.setdefault("phase_timings_s", {})
-    train_res["phase_timings_s"]["init_s"] = t_init
-    train_res["phase_timings_s"]["nominal_ingest_s"] = t_nom
-    train_res["phase_timings_s"]["gpu_ingest_s"] = t_ing
-    train_res["phase_timings_s"]["single_proc_total_s"] = round(time.time() - t_all0, 2)
-    train_res["init"] = init_res
-    train_res["base_model_verified_ckpt"] = str(base_ckpt_resolved) if base_ckpt_resolved is not None else None
-    train_res["base_model_switched"] = base_model_switched
-    train_res["nominal_ingest_ok"] = bool(nom_res["ok"]) if nom_res else None
-    train_res["ingest_summary"] = {
-        "ok": ing_res["ok"],
-        "pytorch_parity_max_abs": ing_res["pytorch_parity_max_abs"],
-        "zero_leak_pass": ing_res["seam_audit_mir2x"]["zero_leak_pass"],
-        "dv_shuf_drop": ing_res["identifiability_loso"]["dv_shuf_drop"],
-        "loso_advisory": ing_res["identifiability_loso"].get("loso_advisory", False),
-        "n_train_sessions": ing_res["bucket"]["n_train_sessions"],
-        "n_val_sessions": ing_res["bucket"]["n_val_sessions"],
-        "gpu_ingest_s": t_ing,
-    }
-    return train_res
+    try:
+        ti1 = time.time()
+        ing_res = ingest_npz_task(
+            registry_path=reg_path,
+            task_name=task_name,
+            npz_dir=Path(npz_dir),
+            role="active",
+            register_policies=eff_reg_policies,
+            onnx_policy_dirs=onnx_policy_dirs,
+            device="auto",
+            shuf_drop_min=shuf_drop_min,
+        )
+        t_ing = round(time.time() - ti1, 2)
+
+        train_res = train_and_select_task(
+            registry_path=reg_path,
+            task_name=task_name,
+            model_policy_id=model_policy_id,
+            auto_graduate=auto_graduate,
+            seeds=seeds,
+            n_workers=n_workers,
+        )
+        train_res.setdefault("phase_timings_s", {})
+        train_res["phase_timings_s"]["init_s"] = t_init
+        train_res["phase_timings_s"]["nominal_ingest_s"] = t_nom
+        train_res["phase_timings_s"]["gpu_ingest_s"] = t_ing
+        train_res["phase_timings_s"]["single_proc_total_s"] = round(time.time() - t_all0, 2)
+        train_res["init"] = init_res
+        train_res["base_model_verified_ckpt"] = str(base_ckpt_resolved) if base_ckpt_resolved is not None else None
+        train_res["base_model_switched"] = base_model_switched
+        train_res["nominal_ingest_ok"] = bool(nom_res["ok"]) if nom_res else None
+        train_res["ingest_summary"] = {
+            "ok": ing_res["ok"],
+            "pytorch_parity_max_abs": ing_res["pytorch_parity_max_abs"],
+            "zero_leak_pass": ing_res["seam_audit_mir2x"]["zero_leak_pass"],
+            "dv_shuf_drop": ing_res["identifiability_loso"]["dv_shuf_drop"],
+            "loso_advisory": ing_res["identifiability_loso"].get("loso_advisory", False),
+            "n_train_sessions": ing_res["bucket"]["n_train_sessions"],
+            "n_val_sessions": ing_res["bucket"]["n_val_sessions"],
+            "gpu_ingest_s": t_ing,
+        }
+        tx_succeeded = bool(train_res.get("ok"))
+        return train_res
+    finally:
+        if not tx_succeeded:
+            save_registry(reg_path, reg_snapshot)
+            cleaned = _cleanup_ungraduated_task_artifacts(
+                work_dir,
+                task_name,
+                registry=reg_snapshot,
+                policy_id_target=expected_policy_id,
+                remove_pool_files=(not had_prior_bucket),
+            )
+            if isinstance(train_res, dict):
+                train_res["rollback_performed"] = True
+                train_res["rollback_cleaned"] = cleaned

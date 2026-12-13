@@ -36,12 +36,14 @@ from q1_supermimic.continual.registry_pipeline import (  # noqa: E402
     GPU_REQUIRED_EXIT_CODE,
     GPURequiredError,
     compute_sampling_weights,
+    discard_task_bucket,
     export_verified_onnx_bundle,
     graduate_task_bucket,
     ingest_and_train_task,
     ingest_npz_task,
     init_registry,
     load_registry,
+    seed_continual_workspace_from_registry,
     train_and_select_task,
 )
 
@@ -142,6 +144,31 @@ def cmd_graduate(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_discard(args: argparse.Namespace) -> int:
+    res = discard_task_bucket(
+        registry_path=Path(args.registry),
+        task_name=args.task_name,
+        model_policy_id=args.model_policy_id,
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_seed_workspace(args: argparse.Namespace) -> int:
+    res = seed_continual_workspace_from_registry(
+        target_work_dir=Path(args.target_work_dir),
+        source_registry_path=Path(args.source_registry),
+        mode=args.mode,
+        target_head_ckpt=Path(args.head_ckpt) if args.head_ckpt else None,
+        target_head_policy_id=args.head_policy_id,
+        recompute_aref_with_head=not bool(args.keep_source_aref),
+        shared_cache_dir=Path(args.shared_cache_dir) if args.shared_cache_dir else None,
+        device=args.device,
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
+
+
 def cmd_train_and_select(args: argparse.Namespace) -> int:
     try:
         res = train_and_select_task(
@@ -228,6 +255,8 @@ def cmd_ingest_and_train(args: argparse.Namespace) -> int:
         "winner_tag": res["selection"]["winner"]["tag"] if res["selection"]["winner"] else None,
         "locked_ckpt": res.get("locked_ckpt"),
         "onnx_export_dir": res.get("onnx_export_dir"),
+        "rollback_performed": bool(res.get("rollback_performed", False)),
+        "rollback_cleaned": res.get("rollback_cleaned"),
         "zero_mujoco_warp_verified": res.get("zero_mujoco_warp_verified"),
         "phase_timings_s": res.get("phase_timings_s", {}),
         "wall_s": res["wall_s"],
@@ -298,6 +327,23 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--model-policy-id", required=True)
     pg.add_argument("--device", default="auto")
     pg.set_defaults(func=cmd_graduate)
+
+    pd = sub.add_parser("discard", help="Discard an ungraduated active task bucket and clean its artifacts")
+    pd.add_argument("--registry", required=True)
+    pd.add_argument("--task-name", required=True)
+    pd.add_argument("--model-policy-id", default=None)
+    pd.set_defaults(func=cmd_discard)
+
+    ps = sub.add_parser("seed_workspace", help="Seed a continual workspace from clean pools of a source registry")
+    ps.add_argument("--target-work-dir", required=True)
+    ps.add_argument("--source-registry", required=True)
+    ps.add_argument("--mode", default="task_free", choices=["bucketed", "task_free"])
+    ps.add_argument("--head-ckpt", default=None)
+    ps.add_argument("--head-policy-id", default=None)
+    ps.add_argument("--keep-source-aref", action="store_true")
+    ps.add_argument("--shared-cache-dir", default=None)
+    ps.add_argument("--device", default="auto")
+    ps.set_defaults(func=cmd_seed_workspace)
 
     pt = sub.add_parser("train_and_select", help="Run unidirectional warm-start WM100 + PPO-WM + 3-tier selection")
     pt.add_argument("--registry", required=True)

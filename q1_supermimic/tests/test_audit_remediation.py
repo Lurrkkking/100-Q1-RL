@@ -283,9 +283,25 @@ class TestAuditRemediation(unittest.TestCase):
         )
         self.assertTrue(g_ws_ok["pass"], f"Warm-start non-M0 head failed unexpectedly: {g_ws_ok['failures']}")
 
-        # Must still reject if single-step drift vs mature head >= 5e-4!
+        # P_base anchors to M_0 in PPO loss, so pulling back toward M_0 with head_step >= 5e-4 must NOT be falsely rejected,
+        # while exceeding cumulative M_0 cap max(2.5e-3, head_old_anchor_mse + 5e-4) = 3.6e-3 MUST still fail!
+        cand_ws_pullback = dict(cand_ws)
+        cand_ws_pullback["static_anchor_mse"] = {"old_anchor_mse": 2.40e-3}
+        cand_ws_pullback["head_step_anchor_mse"] = {"old_anchor_mse": 6.2e-4, "unloaded": 2.8e-4}
+        g_ws_pb = evaluate_tier1_gate(
+            cand_ws_pullback,
+            graduated_tasks=(),
+            graduated_wm_baselines={},
+            task_free_mode=True,
+            base_anchor_names=("old6_gt", "old6_rts", "unloaded"),
+            round_idx_target=1,
+            is_warmstart_round=True,
+            head_old_anchor_mse=3.1e-3,
+        )
+        self.assertTrue(g_ws_pb["pass"], f"Pullback toward M_0 should pass P_base cum gate: {g_ws_pb['failures']}")
+
         cand_ws_bad = dict(cand_ws)
-        cand_ws_bad["head_step_anchor_mse"] = {"old_anchor_mse": 6.2e-4, "unloaded": 2.8e-4}
+        cand_ws_bad["static_anchor_mse"] = {"old_anchor_mse": 3.70e-3}
         g_ws_bad = evaluate_tier1_gate(
             cand_ws_bad,
             graduated_tasks=(),
@@ -297,7 +313,7 @@ class TestAuditRemediation(unittest.TestCase):
             head_old_anchor_mse=3.1e-3,
         )
         self.assertFalse(g_ws_bad["pass"])
-        self.assertTrue(any("base_old_anchor_step_mse" in f for f in g_ws_bad["failures"]))
+        self.assertTrue(any("base_old_anchor_cum_mse" in f for f in g_ws_bad["failures"]))
 
 
 if __name__ == "__main__":

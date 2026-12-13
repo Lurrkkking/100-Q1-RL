@@ -15,7 +15,9 @@ import unittest
 import torch
 
 from q1_supermimic.continual.self_calibrated_anchor import (
+    BaseWhiteningStats,
     apply_peak_aref_protection,
+    build_mir2x_pair_partner,
     compute_self_calibrated_coverage_and_ratios,
     fit_base_whitening_stats,
 )
@@ -164,6 +166,116 @@ class TestSelfCalibratedAnchor(unittest.TestCase):
         self.assertEqual(n_ref + n_pres, 100)
         self.assertTrue(torch.equal(upd[p_ov <= 0.5], old_a[p_ov <= 0.5]))
         self.assertTrue(torch.equal(upd[p_ov > 0.5], new_a[p_ov > 0.5]))
+
+    def test_orthogonal_single_axis_vy_wz_protected_when_new_is_stand_and_vx(self) -> None:
+        """When new batch has ONLY stand + vx at the same z_slow, historical vy (lateral) and wz (turning)
+        must receive strong protection (w_i >= 1.5) and retain their graduation a_ref bit-identically!"""
+        gen = torch.Generator().manual_seed(505)
+        # Base stats matching realistic Q1 command spread: vx/vy/wz std ~ [0.45, 0.25, 0.45]
+        z_base = torch.randn((480, 16), generator=gen)
+        c_base = torch.randn((480, 3), generator=gen) * torch.tensor([0.45, 0.25, 0.45])
+        zu, cu, tru, tmu = _make_cluster(
+            gen, n_traj=4, n_per_traj=80,
+            z_center=torch.zeros(16), c_center=torch.zeros(3),
+            z_scale=0.18, c_scale=0.08,
+        )
+        stats = fit_base_whitening_stats(
+            z_base, c_base, z_slow_unloaded=zu, c_cmd_unloaded=cu, traj_ids_unloaded=tru, time_ids_unloaded=tmu
+        )
+
+        z_dyn = torch.zeros(16)
+        z_dyn[4] = 2.5
+        # Historical pool at the EXACT same z_slow has: stand, vx, vy_left, vy_right, wz_left, wz_right
+        zh_st, ch_st, _, _ = _make_cluster(gen, 2, 50, z_dyn, torch.tensor([0.0, 0.0, 0.0]), z_scale=0.15, c_scale=0.04)
+        zh_vx, ch_vx, _, _ = _make_cluster(gen, 2, 50, z_dyn, torch.tensor([0.65, 0.0, 0.0]), z_scale=0.15, c_scale=0.05)
+        zh_vyl, ch_vyl, _, _ = _make_cluster(gen, 2, 50, z_dyn, torch.tensor([0.0, +0.42, 0.0]), z_scale=0.15, c_scale=0.04)
+        zh_vyr, ch_vyr, _, _ = _make_cluster(gen, 2, 50, z_dyn, torch.tensor([0.0, -0.42, 0.0]), z_scale=0.15, c_scale=0.04)
+        zh_wzl, ch_wzl, _, _ = _make_cluster(gen, 2, 50, z_dyn, torch.tensor([0.0, 0.0, +0.75]), z_scale=0.15, c_scale=0.05)
+        zh_wzr, ch_wzr, _, _ = _make_cluster(gen, 2, 50, z_dyn, torch.tensor([0.0, 0.0, -0.75]), z_scale=0.15, c_scale=0.05)
+
+        # New batch at the SAME z_slow ONLY covers stand + vx (NO vy, NO wz!)
+        zn_st, cn_st, tr_st, tm_st = _make_cluster(gen, 3, 60, z_dyn, torch.tensor([0.0, 0.0, 0.0]), z_scale=0.15, c_scale=0.04)
+        zn_vx, cn_vx, tr_vx, tm_vx = _make_cluster(gen, 3, 60, z_dyn, torch.tensor([0.65, 0.0, 0.0]), z_scale=0.15, c_scale=0.05)
+        z_new = torch.cat([zn_st, zn_vx], dim=0)
+        c_new = torch.cat([cn_st, cn_vx], dim=0)
+        tr_new = torch.cat([tr_st, tr_vx + 3], dim=0)
+        tm_new = torch.cat([tm_st, tm_vx], dim=0)
+
+        z_hist = torch.cat([zh_st, zh_vx, zh_vyl, zh_vyr, zh_wzl, zh_wzr], dim=0)
+        c_hist = torch.cat([ch_st, ch_vx, ch_vyl, ch_vyr, ch_wzl, ch_wzr], dim=0)
+        res = compute_self_calibrated_coverage_and_ratios(
+            z_new=z_new, c_new=c_new, traj_new=tr_new, time_new=tm_new, stats=stats,
+            z_hist=z_hist, c_hist=c_hist,
+        )
+        w_h = res["w_hist"]
+        p_ov = res["p_overlap_hist"]
+        w_cov = float(w_h[:200].mean().item())
+        w_vy = float(w_h[200:400].mean().item())
+        w_wz = float(w_h[400:600].mean().item())
+        self.assertLess(w_cov, 0.5, f"Covered stand+vx should be unanchored (<0.5), got {w_cov:.3f}")
+        self.assertGreaterEqual(w_vy, 1.5, f"Uncovered vy lateral MUST stay protected (>=1.5), got {w_vy:.3f}")
+        self.assertGreaterEqual(w_wz, 1.5, f"Uncovered wz turning MUST stay protected (>=1.5), got {w_wz:.3f}")
+
+        # Graduation peak a_ref protection must preserve vy & wz bit-identically!
+        old_aref = torch.randn((z_hist.shape[0], 22), generator=gen)
+        new_aref = torch.randn((z_hist.shape[0], 22), generator=gen)
+        upd_aref, _, _ = apply_peak_aref_protection(old_aref, new_aref, p_ov, overlap_threshold=0.5)
+        self.assertTrue(
+            torch.equal(upd_aref[200:], old_aref[200:]),
+            "Uncovered historical vy & wz a_ref must be preserved bit-identically on graduation!",
+        )
+
+    def test_twin_pair_symmetric_weights_bit_identical(self) -> None:
+        """Even with intentionally skewed base_whitening stats, (orig, mir) twins must receive bit-identical
+        d_hist, p_overlap_hist, w_hist, v_hist, and v_new."""
+        gen = torch.Generator().manual_seed(606)
+        stats = BaseWhiteningStats(
+            z_mean=torch.linspace(-0.3, 0.4, 16),
+            z_std=torch.linspace(0.5, 1.5, 16),
+            c_mean=torch.tensor([0.12, 0.18, -0.15]),  # Intentionally asymmetric vy/wz mean!
+            c_std=torch.tensor([0.40, 0.25, 0.45]),
+            sigma_base_50=0.35,
+            sigma_base_95=0.75,
+        )
+
+        # Build 2x mirrored new pool (2 orig trajs + 2 mir trajs) and hist pool (2 orig + 2 mir)
+        n_orig = 2
+        t_len = 50
+        z_no = torch.randn((n_orig * t_len, 16), generator=gen) * 0.4
+        c_no = torch.randn((n_orig * t_len, 3), generator=gen) * torch.tensor([0.4, 0.2, 0.3]) + torch.tensor([0.3, 0.15, 0.1])
+        z_nm = z_no.clone(); z_nm[:, 1::2] = -z_nm[:, 1::2]
+        c_nm = c_no * torch.tensor([1.0, -1.0, -1.0])
+        z_new = torch.cat([z_no, z_nm], dim=0)
+        c_new = torch.cat([c_no, c_nm], dim=0)
+        bb_new = torch.arange(2 * n_orig).repeat_interleave(t_len)
+        tt_new = torch.arange(t_len).repeat(2 * n_orig)
+        partner_new = build_mir2x_pair_partner(bb_new, tt_new, n_orig)
+
+        z_ho = torch.randn((n_orig * t_len, 16), generator=gen) * 0.4 + 1.2
+        c_ho = torch.randn((n_orig * t_len, 3), generator=gen) * torch.tensor([0.4, 0.3, 0.4]) + torch.tensor([-0.2, 0.35, -0.25])
+        z_hm = z_ho.clone(); z_hm[:, 1::2] = -z_hm[:, 1::2]
+        c_hm = c_ho * torch.tensor([1.0, -1.0, -1.0])
+        z_hist = torch.cat([z_ho, z_hm], dim=0)
+        c_hist = torch.cat([c_ho, c_hm], dim=0)
+        bb_hist = torch.arange(2 * n_orig).repeat_interleave(t_len)
+        tt_hist = torch.arange(t_len).repeat(2 * n_orig)
+        partner_hist = build_mir2x_pair_partner(bb_hist, tt_hist, n_orig)
+
+        res = compute_self_calibrated_coverage_and_ratios(
+            z_new=z_new,
+            c_new=c_new,
+            traj_new=bb_new % n_orig,
+            time_new=tt_new,
+            stats=stats,
+            z_hist=z_hist,
+            c_hist=c_hist,
+            new_pair_partner=partner_new,
+            hist_pair_partner=partner_hist,
+        )
+        half = n_orig * t_len
+        for key in ("d_hist", "p_overlap_hist", "w_hist", "v_hist", "v_new"):
+            t = res[key]
+            self.assertTrue(torch.equal(t[:half], t[half:]), f"{key} must be bit-identical across (orig, mir) twins!")
 
 
 if __name__ == "__main__":
