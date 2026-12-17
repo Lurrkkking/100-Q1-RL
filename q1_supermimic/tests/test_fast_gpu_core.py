@@ -110,6 +110,26 @@ class TestFastGPUCore(unittest.TestCase):
         l_eg = res_eg["loss_hist"][-1]["loss_total"]
         print(f"\n  [WM100 CUDAGraph] wall={res_cg['wm_time_s']}s vs eager={res_eg['wm_time_s']}s | loss_cg={l_cg} vs loss_eg={l_eg}")
         self.assertLess(abs(l_cg - l_eg) / max(abs(l_eg), 1e-4), 0.10)
+        self.assertEqual(res_cg.get("swa_count"), 0)
+
+        # Verify Polyak/SWA tail averaging keeps FastEncoder bit-frozen and stays outside CUDAGraph
+        b_swa = load_checkpoint_bundle_fast(M0_CKPT, device=device)
+        b_raw = copy.deepcopy(b_swa)
+        swa_cfg = _SimpleCfg(**{**vars(wm_cfg), "wm_steps": 20, "wm_swa_tail_frac": 0.40})
+        raw_cfg = _SimpleCfg(**{**vars(wm_cfg), "wm_steps": 20, "wm_swa_tail_frac": 0.0})
+        torch.manual_seed(142); torch.cuda.manual_seed_all(142)
+        r_swa = train_continual_wm_step3_cudagraph(b_swa, rep, b_swa.config["wm"], [(p_real, 1.0)], swa_cfg, use_cudagraph=True)
+        torch.manual_seed(142); torch.cuda.manual_seed_all(142)
+        r_raw = train_continual_wm_step3_cudagraph(b_raw, rep, b_raw.config["wm"], [(p_real, 1.0)], raw_cfg, use_cudagraph=False)
+        self.assertTrue(r_swa["cudagraph_used"])
+        self.assertEqual(r_swa["swa_count"], 8)
+        self.assertEqual(r_raw["swa_count"], 0)
+        swa_fast_diff = max(float((b_swa.fast_encoder.state_dict()[k] - v).abs().max().item()) for k, v in fast_before.items())
+        self.assertEqual(swa_fast_diff, 0.0)
+        for p in list(b_swa.dynamics.parameters()) + list(b_swa.latent_dynamics.parameters()) + list(b_swa.history_encoder.parameters()):
+            self.assertTrue(torch.isfinite(p).all().item())
+        dyn_diff = max(float((p1 - p2).abs().max().item()) for p1, p2 in zip(b_swa.dynamics.parameters(), b_raw.dynamics.parameters()))
+        self.assertGreater(dyn_diff, 0.0, "SWA averaged params should differ from raw final iterate")
 
     def test_03_batched3_pure_fp32_zero_cross_seed_contamination_and_speed(self) -> None:
         if not torch.cuda.is_available():
@@ -451,6 +471,247 @@ class TestFastGPUCore(unittest.TestCase):
             self.assertTrue(out.get("equivariant_critic_enabled"))
             self.assertTrue(out.get("symmetric_log_std_enabled"))
             self.assertEqual(float(out["max_log_std_lr_diff"]), 0.0)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_mm
+            torch.backends.cudnn.allow_tf32 = prev_cu
+
+    def test_06_decoupled_kl_nonzero_and_single_step_iter1_lr_adjustment(self) -> None:
+        """Verify 3-seed CUDAGraph PPO with `kl_mode='decoupled'`:
+        1. `kl_prot > 0` and `kl_act > 0` in BOTH per-seed logs AND save_callback meta.
+        2. At `it001`, even when KL spikes > 1.5x desired, `actor_lr` decreases by at most 1.5x ONCE
+           (NEVER slashed across mini-batches down to `1e-6`!).
+        """
+        from q1_supermimic.continual.fast_gpu_core import (
+            WeightedStartPoolSpec,
+            preextract_pool_latents,
+            train_ppo_wm_batched3_pure_fp32,
+        )
+
+        prev_mm = torch.backends.cuda.matmul.allow_tf32
+        prev_cu = torch.backends.cudnn.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        try:
+            device = "cuda:0"
+            b = load_checkpoint_bundle_fast(M0_CKPT, device=device)
+            payload = torch.load(M0_CKPT, map_location="cpu", weights_only=False)
+            env = LightweightQ1Env(b.env_cfg, device=device)
+            rep = make_lightweight_gencoord_rep(env, device=device)
+            d_real = torch.load(REAL_POOL, map_location="cpu", weights_only=False)
+            p_real = build_pool_from_dict(
+                d_real, label_mode=PROVENANCE_REAL_EST, step_convention=STEP_CONVENTION_PRE,
+                device=device, verify_contract=False,
+            )
+            with torch.no_grad():
+                p_real._static_aref = torch.zeros_like(p_real.action)
+            preextract_pool_latents(p_real, b.history_encoder, b.fast_encoder, min_age=16, include_mirror=True)
+
+            sp_base = WeightedStartPoolSpec(name="base", pool=p_real, slot_fraction=0.70, anchor_weights=2.0)
+            sp_act = WeightedStartPoolSpec(name="act", pool=p_real, slot_fraction=0.30, anchor_weights=0.0)
+            anc_spec = WeightedStartPoolSpec(name="anc", pool=p_real, slot_fraction=1.0, anchor_weights=2.0)
+
+            lr_init = 3e-5
+            ppo_cfg = _SimpleCfg(
+                num_envs=512, horizon=8, num_iterations=3, critic_warmup_iters=1, critic_warmup_epochs=2,
+                num_learning_epochs=4, num_mini_batches=4, clip_param=0.2, gamma=0.99, lam=0.95,
+                value_loss_coef=1.0, entropy_coef=0.0, init_std=0.08, std_min=0.03, std_max=0.25,
+                actor_lr=lr_init, critic_lr=3e-4, lr_min=1e-6, min_actor_lr=1e-6, lr_max=2e-4, max_actor_lr=1e-4,
+                max_grad_norm=1.0, use_clipped_value_loss=True, schedule="adaptive", desired_kl=0.008,
+                desired_kl_prot=0.008, desired_kl_act=0.018, kl_mode="decoupled",
+                anchor_weight=2.0, anchor_batch=128, mirror_loss_weight=1.5, min_age=16, reset_on_done=True,
+            )
+            cb_metas: list[dict] = []
+
+            def _cb(seed_i, it_i, _b, _c, meta):
+                cb_metas.append(dict(meta))
+                return f"s{seed_i}_it{it_i}"
+
+            out = train_ppo_wm_batched3_pure_fp32(
+                b, rep, env, payload, [sp_base, sp_act], [anc_spec], ppo_cfg,
+                seeds=(142, 1142, 2142), save_iters=(1, 3), save_callback=_cb, use_cudagraph=True,
+            )
+            self.assertTrue(out["cudagraph_used"], "CUDAGraph must be active for 3-seed decoupled KL PPO")
+            self.assertEqual(len(cb_metas), 6)
+
+            for sk, srec in out["per_seed"].items():
+                logs = srec.get("logs", [])
+                self.assertGreaterEqual(len(logs), 2, f"{sk} missing per-iter logs")
+                log1 = next(x for x in logs if x["iter"] == 1)
+                self.assertGreater(float(log1["kl_prot"]), 0.0, f"{sk} it001 kl_prot must be > 0: {log1}")
+                self.assertGreater(float(log1["kl_act"]), 0.0, f"{sk} it001 kl_act must be > 0: {log1}")
+                # Single-iteration LR change is bounded by [lr_init / 1.5, lr_init * 1.5] (NEVER 1e-6!)
+                lr1 = float(log1["actor_lr"])
+                self.assertGreaterEqual(lr1, lr_init / 1.5 - 1e-7, f"{sk} it001 lr over-slashed: {lr1}")
+                self.assertLessEqual(lr1, lr_init * 1.5 + 1e-7, f"{sk} it001 lr over-increased: {lr1}")
+
+            for m in cb_metas:
+                self.assertGreater(float(m["kl_prot"]), 0.0, f"save_callback meta kl_prot must be > 0: {m}")
+                self.assertGreater(float(m["kl_act"]), 0.0, f"save_callback meta kl_act must be > 0: {m}")
+                if m["iter"] == 1:
+                    self.assertGreaterEqual(float(m["actor_lr"]), lr_init / 1.5 - 1e-7)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_mm
+            torch.backends.cudnn.allow_tf32 = prev_cu
+
+    def test_07_m1_paired_raw_anchor_delta_mirror_and_m3_affine_precond_parity(self) -> None:
+        """Verify Mechanism M1 (strict `(orig, mir)` paired raw `_static_aref` + antithetic noise +
+        Equivariant-Delta Mirror Loss) & Mechanism M3 (affine-centered `z_slow` preconditioning with
+        `< 1e-7` folded/unfolded `nn.Linear` parity and zero ONNX schema change)."""
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        from q1_supermimic.algo.q1_models import build_q1_critic
+        from q1_supermimic.algo.symmetry import mirror_q1_dof
+        from q1_supermimic.continual.fast_gpu_core import (
+            WeightedStartPoolSpec,
+            _gather_pair_batch,
+            _prepare_weighted_start_spec,
+            _sample_spec_indices,
+            preextract_pool_latents,
+            train_ppo_wm_batched3_pure_fp32,
+        )
+        from q1_supermimic.continual.mirror_aug import augment_pool_dict_with_mirror
+
+        prev_mm = torch.backends.cuda.matmul.allow_tf32
+        prev_cu = torch.backends.cudnn.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        try:
+            device = "cuda:0"
+            b = load_checkpoint_bundle_fast(M0_CKPT, device=device)
+            payload = torch.load(M0_CKPT, map_location="cpu", weights_only=False)
+            env = LightweightQ1Env(b.env_cfg, device=device)
+            rep = make_lightweight_gencoord_rep(env, device=device)
+            cri = build_q1_critic(54, 3, 0, 24, tuple(payload["config"]["critic_hidden_dims"])).to(device)
+            cri.load_state_dict(payload["critic"])
+
+            # --- Part A: M3 exact affine folding & unfolding `nn.Linear` forward parity (< 1e-7) ---
+            gen = torch.Generator(device=device).manual_seed(2026)
+            zm = torch.randn((16,), generator=gen, device=device) * 0.95  # norm ~ 3.8 like real z_mean
+            sz = torch.linspace(1.5, 6.0, 16, device=device)
+            bac = BatchedKSeedActorCritic(
+                b.actor, cri, k_seeds=2, v_max=50.0, z_slow_mean=zm, z_slow_scale=sz, z_slow_dim=16
+            ).to(device)
+            self.assertTrue(bac.use_z_precond)
+
+            # Direct first-layer nn.Linear exactness on realistic bounded inputs:
+            # 1. Pure scale (z_mean=None): strict < 1e-7 max abs error in FP32
+            bac_sc = BatchedKSeedActorCritic(
+                b.actor, cri, k_seeds=1, v_max=50.0, z_slow_mean=None, z_slow_scale=sz, z_slow_dim=16
+            ).to(device)
+            x_a_orig = torch.randn((128, int(b.actor.mlp[0].in_features)), generator=gen, device=device) * 0.25
+            x_a_orig[:, bac.actor_z_lo : bac.actor_z_hi] = zm.unsqueeze(0) + torch.randn((128, 16), generator=gen, device=device) * 0.06
+            x_a_sc = x_a_orig.clone()
+            x_a_sc[:, bac.actor_z_lo : bac.actor_z_hi] = x_a_orig[:, bac.actor_z_lo : bac.actor_z_hi] * sz
+            with torch.no_grad():
+                lin_a_sc_err = float((bac_sc.actors[0].mlp[0](x_a_sc) - b.actor.mlp[0](x_a_orig)).abs().max().item())
+            act_sc_exp, _ = bac_sc.export_seed_to_modules(0, b.actor, cri)
+            with torch.no_grad():
+                unfold_sc_err = float((act_sc_exp.mlp[0](x_a_orig) - b.actor.mlp[0](x_a_orig)).abs().max().item())
+            self.assertLess(lin_a_sc_err, 1e-6, f"M3 scaled Actor mlp[0] err={lin_a_sc_err}")
+            # Pure-scale unfolded round-trip: within <= 2 FP32 ULP (2.5e-7) abs and < 1e-7 relative!
+            self.assertLess(unfold_sc_err, 2.5e-7, f"M3 pure-scale unfolded Actor mlp[0] err={unfold_sc_err}")
+            self.assertLess(
+                unfold_sc_err / max(float(b.actor.mlp[0](x_a_orig).abs().max().item()), 1.0),
+                1e-7,
+                f"M3 pure-scale unfolded Actor mlp[0] rel err={unfold_sc_err}",
+            )
+
+            # 2. Full affine-centered (z_mean norm ~ 3.8 + scale): exact weight round-trip < 1e-7, FP32 linear < 1e-6!
+            x_a_pre = x_a_orig.clone()
+            x_a_pre[:, bac.actor_z_lo : bac.actor_z_hi] = (x_a_orig[:, bac.actor_z_lo : bac.actor_z_hi] - zm) * sz
+            with torch.no_grad():
+                lin_a_err = float((bac.actors[0].mlp[0](x_a_pre) - b.actor.mlp[0](x_a_orig)).abs().max().item())
+
+            x_c_orig = torch.randn((128, int(cri[0].in_features)), generator=gen, device=device) * 0.25
+            x_c_orig[:, bac.critic_z_lo : bac.critic_z_hi] = zm.unsqueeze(0) + torch.randn((128, 16), generator=gen, device=device) * 0.06
+            x_c_pre = x_c_orig.clone()
+            x_c_pre[:, bac.critic_z_lo : bac.critic_z_hi] = (x_c_orig[:, bac.critic_z_lo : bac.critic_z_hi] - zm) * sz
+            with torch.no_grad():
+                lin_c_err = float((bac.critics[0][0](x_c_pre) - cri[0](x_c_orig)).abs().max().item())
+            self.assertLess(lin_a_err, 1e-6, f"M3 folded Actor mlp[0] err={lin_a_err}")
+            self.assertLess(lin_c_err, 1e-6, f"M3 folded Critic[0] err={lin_c_err}")
+
+            # Unmodified round-trip: weight error < 1e-7, forward error < 1e-6
+            act_rt, cri_rt = bac.export_seed_to_modules(0, b.actor, cri)
+            with torch.no_grad():
+                w_rt_a = float((act_rt.mlp[0].weight - b.actor.mlp[0].weight).abs().max().item())
+                w_rt_c = float((cri_rt[0].weight - cri[0].weight).abs().max().item())
+                fwd_rt_a = float((act_rt.mlp[0](x_a_orig) - b.actor.mlp[0](x_a_orig)).abs().max().item())
+                fwd_rt_c = float((cri_rt[0](x_c_orig) - cri[0](x_c_orig)).abs().max().item())
+            self.assertLess(w_rt_a, 1e-7, f"M3 Actor weight round-trip err={w_rt_a}")
+            self.assertLess(w_rt_c, 1e-7, f"M3 Critic weight round-trip err={w_rt_c}")
+            self.assertLess(fwd_rt_a, 1e-6, f"M3 Actor round-trip fwd err={fwd_rt_a}")
+            self.assertLess(fwd_rt_c, 1e-6, f"M3 Critic round-trip fwd err={fwd_rt_c}")
+
+            # Simulate gradient update inside preconditioned space, then unfold & verify FP32 linear parity < 1e-6
+            with torch.no_grad():
+                bac.actors[0].mlp[0].weight.add_(torch.randn_like(bac.actors[0].mlp[0].weight) * 1e-3)
+                bac.critics[0][0].weight.add_(torch.randn_like(bac.critics[0][0].weight) * 1e-3)
+            act_exp, cri_exp = bac.export_seed_to_modules(0, b.actor, cri)
+            with torch.no_grad():
+                unfold_a_err = float((act_exp.mlp[0](x_a_orig) - bac.actors[0].mlp[0](x_a_pre)).abs().max().item())
+                unfold_c_err = float((cri_exp[0](x_c_orig) - bac.critics[0][0](x_c_pre)).abs().max().item())
+            self.assertLess(unfold_a_err, 1e-6, f"M3 unfolded Actor mlp[0] err={unfold_a_err}")
+            self.assertLess(unfold_c_err, 1e-6, f"M3 unfolded Critic[0] err={unfold_c_err}")
+
+            # --- Part B: M1 strict mir2x raw `_static_aref` pairing & antithetic noise unbiasedness ---
+            d_raw = torch.load(REAL_POOL, map_location="cpu", weights_only=False)
+            d_mir = augment_pool_dict_with_mirror(d_raw) if not d_raw.get("mirror_augmented") else d_raw
+            p_mir = build_pool_from_dict(
+                d_mir, label_mode=PROVENANCE_REAL_EST, step_convention=STEP_CONVENTION_PRE, device=device, verify_contract=False
+            )
+            p_mir._is_mirrored_2x = True  # type: ignore[attr-defined]
+            B_tot, T_tot = p_mir.action.shape[0], p_mir.action.shape[1]
+            n_orig = B_tot // 2
+            # Intentionally embed non-zero antisymmetric offset in raw _static_aref so mir != mirror_q1_dof(orig)
+            a_ref = torch.randn((B_tot, T_tot, 22), dtype=torch.float32, device=device) * 0.1
+            a_ref[:n_orig, :, 3] += 0.05
+            a_ref[n_orig:, :, 3] += 0.05  # same sign on L knee -> non-equivariant raw target!
+            p_mir._static_aref = a_ref  # type: ignore[attr-defined]
+            preextract_pool_latents(p_mir, b.history_encoder, b.fast_encoder, min_age=16, include_mirror=False)
+
+            sp_m = WeightedStartPoolSpec(name="mir_raw", pool=p_mir, slot_fraction=1.0, anchor_weights=2.0)
+            _prepare_weighted_start_spec(sp_m, min_age=16)
+            idx_o = _sample_spec_indices(sp_m, 64, torch.Generator(device=device).manual_seed(11), orig_only=True)
+            dp = _gather_pair_batch(sp_m, idx_o, history_length=4, enable_mirror=True, include_aref=True)
+            bo = sp_m.bb[idx_o]
+            to = sp_m.tt[idx_o]
+            bm = bo + n_orig
+            self.assertTrue(torch.equal(dp["a_ref"][:, 0], a_ref[bo, to]))
+            self.assertTrue(torch.equal(dp["a_ref"][:, 1], a_ref[bm, to]), "Must fetch raw _static_aref[b_m], NOT mirror(a_ref_o)!")
+            self.assertGreater(float((dp["a_ref"][:, 1] - mirror_q1_dof(dp["a_ref"][:, 0])).abs().max().item()), 1e-2)
+            self.assertTrue(torch.equal(dp["z_slow_mir"][:, 0], dp["z_slow"][:, 1]))
+            self.assertTrue(torch.equal(dp["z_slow_mir"][:, 1], dp["z_slow"][:, 0]))
+
+            # Antithetic exploration noise L/R exact zero-sum unbiasedness across paired twins
+            eps_h = torch.randn((2048, 22), generator=gen, device=device)
+            eps_pair = torch.stack([eps_h, mirror_q1_dof(eps_h)], dim=1)  # [2048, 2, 22]
+            # L knee (3) + R knee (9) mean across pairs must be identically equal!
+            mean_lk = float(eps_pair[:, :, 3].mean().item())
+            mean_rk = float(eps_pair[:, :, 9].mean().item())
+            self.assertAlmostEqual(mean_lk, mean_rk, places=6)
+
+            # End-to-end 2-iter CUDAGraph PPO with M1 + Delta-Mirror + Affine-M3
+            sp_act = WeightedStartPoolSpec(name="act", pool=p_mir, slot_fraction=0.30, anchor_weights=0.0)
+            sp_base = WeightedStartPoolSpec(name="base", pool=p_mir, slot_fraction=0.70, anchor_weights=2.0)
+            ppo_cfg = _SimpleCfg(
+                num_envs=256, horizon=8, num_iterations=2, critic_warmup_iters=1, critic_warmup_epochs=2,
+                num_learning_epochs=2, num_mini_batches=2, clip_param=0.2, gamma=0.99, lam=0.95,
+                value_loss_coef=1.0, entropy_coef=0.0, init_std=0.08, std_min=0.03, std_max=0.25,
+                actor_lr=3e-5, critic_lr=3e-4, lr_min=1e-6, min_actor_lr=1e-6, lr_max=2e-4, max_actor_lr=1e-4,
+                max_grad_norm=1.0, use_clipped_value_loss=True, schedule="adaptive", desired_kl=0.008,
+                desired_kl_prot=0.008, desired_kl_act=0.018, kl_mode="decoupled",
+                anchor_weight=2.0, anchor_batch=64, mirror_loss_weight=1.5, min_age=16, reset_on_done=True,
+            )
+            out = train_ppo_wm_batched3_pure_fp32(
+                b, rep, env, payload, [sp_base, sp_act], [sp_m], ppo_cfg,
+                seeds=(142, 1142), save_iters=(2,), use_cudagraph=True,
+                z_slow_mean=zm, z_slow_scale=sz, use_delta_mirror=True,
+            )
+            self.assertTrue(out["cudagraph_used"])
+            self.assertTrue(out["paired_rollout_enabled"])
+            self.assertTrue(out["delta_mirror_enabled"])
+            self.assertTrue(out["z_slow_precond_enabled"])
         finally:
             torch.backends.cuda.matmul.allow_tf32 = prev_mm
             torch.backends.cudnn.allow_tf32 = prev_cu

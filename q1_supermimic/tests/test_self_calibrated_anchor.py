@@ -18,6 +18,7 @@ from q1_supermimic.continual.self_calibrated_anchor import (
     BaseWhiteningStats,
     apply_peak_aref_protection,
     build_mir2x_pair_partner,
+    compute_cross_chunk_knn_inv_density,
     compute_self_calibrated_coverage_and_ratios,
     fit_base_whitening_stats,
 )
@@ -193,9 +194,10 @@ class TestSelfCalibratedAnchor(unittest.TestCase):
         zh_wzl, ch_wzl, _, _ = _make_cluster(gen, 2, 50, z_dyn, torch.tensor([0.0, 0.0, +0.75]), z_scale=0.15, c_scale=0.05)
         zh_wzr, ch_wzr, _, _ = _make_cluster(gen, 2, 50, z_dyn, torch.tensor([0.0, 0.0, -0.75]), z_scale=0.15, c_scale=0.05)
 
-        # New batch at the SAME z_slow ONLY covers stand + vx (NO vy, NO wz!)
-        zn_st, cn_st, tr_st, tm_st = _make_cluster(gen, 3, 60, z_dyn, torch.tensor([0.0, 0.0, 0.0]), z_scale=0.15, c_scale=0.04)
+        # New batch at the SAME z_slow ONLY covers stand + vx (NO vy, NO wz — realistic deadband |vy|,|wz| < 0.04!)
+        zn_st, cn_st, tr_st, tm_st = _make_cluster(gen, 3, 60, z_dyn, torch.tensor([0.0, 0.0, 0.0]), z_scale=0.15, c_scale=0.015)
         zn_vx, cn_vx, tr_vx, tm_vx = _make_cluster(gen, 3, 60, z_dyn, torch.tensor([0.65, 0.0, 0.0]), z_scale=0.15, c_scale=0.05)
+        cn_vx[:, 1:] *= 0.25  # pure vx trajectory has zero lateral/yaw command beyond deadband
         z_new = torch.cat([zn_st, zn_vx], dim=0)
         c_new = torch.cat([cn_st, cn_vx], dim=0)
         tr_new = torch.cat([tr_st, tr_vx + 3], dim=0)
@@ -276,6 +278,154 @@ class TestSelfCalibratedAnchor(unittest.TestCase):
         for key in ("d_hist", "p_overlap_hist", "w_hist", "v_hist", "v_new"):
             t = res[key]
             self.assertTrue(torch.equal(t[:half], t[half:]), f"{key} must be bit-identical across (orig, mir) twins!")
+
+    def test_factorized_zc_separates_different_payload_same_cmd_and_protects_orthogonal_axis(self) -> None:
+        """Factorized `(z_slow, cmd)` calibration:
+          1. Command diversity across `nominal_unloaded` sessions MUST NOT pollute physical `sigma_base_95`.
+          2. Different `z_slow` payload + IDENTICAL velocity command -> low p_overlap, protected (`w_i >= 1.5`).
+          3. Same `z_slow` payload + IDENTICAL velocity command -> high p_overlap, unlocked (`w_i < 0.5`).
+          4. Same `z_slow` payload + UNCOLLECTED orthogonal command (`vy` / `wz`) -> protected (`w_i >= 1.5`).
+        """
+        gen = torch.Generator().manual_seed(707)
+        # Base pool with wide cmd spread
+        z_base = torch.randn((480, 16), generator=gen)
+        c_base = torch.randn((480, 3), generator=gen) * torch.tensor([0.45, 0.25, 0.45])
+        # Nominal unloaded sessions: tight z_slow, BUT each trajectory walks in a totally different direction!
+        zu_parts, cu_parts, tru_parts, tmu_parts = [], [], [], []
+        dirs = [
+            torch.tensor([+0.9, 0.0, 0.0]),
+            torch.tensor([-0.7, 0.0, 0.0]),
+            torch.tensor([0.0, +0.5, 0.0]),
+            torch.tensor([0.0, 0.0, +0.9]),
+        ]
+        for ti, dvec in enumerate(dirs):
+            z_i, c_i, _, tm_i = _make_cluster(gen, 1, 80, torch.zeros(16), dvec, z_scale=0.18, c_scale=0.05)
+            zu_parts.append(z_i)
+            cu_parts.append(c_i)
+            tru_parts.append(torch.full((80,), ti, dtype=torch.long))
+            tmu_parts.append(tm_i)
+        stats = fit_base_whitening_stats(
+            z_base,
+            c_base,
+            z_slow_unloaded=torch.cat(zu_parts, dim=0),
+            c_cmd_unloaded=torch.cat(cu_parts, dim=0),
+            traj_ids_unloaded=torch.cat(tru_parts, dim=0),
+            time_ids_unloaded=torch.cat(tmu_parts, dim=0),
+        )
+        # Pure d_z floor MUST stay tight (< 0.5) despite huge cross-session command differences!
+        self.assertLess(stats.sigma_base_95, 0.50, f"Command diversity polluted sigma_base_95={stats.sigma_base_95}")
+
+        z_left = torch.zeros(16); z_left[0] = +2.2; z_left[1] = -1.5
+        z_front = torch.zeros(16); z_front[2] = +2.2; z_front[3] = +1.5  # Different physical payload!
+
+        # New batch: left payload walking forward vx=+0.6 & stand
+        zn_f, cn_f, tr_f, tm_f = _make_cluster(gen, 3, 60, z_left, torch.tensor([+0.6, 0.0, 0.0]), z_scale=0.16, c_scale=0.04)
+        zn_s, cn_s, tr_s, tm_s = _make_cluster(gen, 3, 60, z_left, torch.tensor([0.0, 0.0, 0.0]), z_scale=0.16, c_scale=0.04)
+        z_new = torch.cat([zn_f, zn_s], dim=0)
+        c_new = torch.cat([cn_f, cn_s], dim=0)
+        tr_new = torch.cat([tr_f, tr_s + 3], dim=0)
+        tm_new = torch.cat([tm_f, tm_s], dim=0)
+
+        # Historical groups:
+        #   (A) Different payload (front) + IDENTICAL vx=+0.6 command -> MUST stay protected!
+        zh_diff_z, ch_diff_z, _, _ = _make_cluster(gen, 2, 50, z_front, torch.tensor([+0.6, 0.0, 0.0]), z_scale=0.16, c_scale=0.04)
+        #   (B) Same payload (left) + IDENTICAL vx=+0.6 command -> MUST unlock!
+        zh_same_zc, ch_same_zc, _, _ = _make_cluster(gen, 2, 50, z_left, torch.tensor([+0.6, 0.0, 0.0]), z_scale=0.16, c_scale=0.04)
+        #   (C) Same payload (left) + UNCOLLECTED orthogonal vy=+0.45 / wz=+0.75 -> MUST stay protected!
+        zh_orth_vy, ch_orth_vy, _, _ = _make_cluster(gen, 2, 50, z_left, torch.tensor([0.0, +0.45, 0.0]), z_scale=0.16, c_scale=0.04)
+        zh_orth_wz, ch_orth_wz, _, _ = _make_cluster(gen, 2, 50, z_left, torch.tensor([0.0, 0.0, +0.75]), z_scale=0.16, c_scale=0.04)
+
+        res = compute_self_calibrated_coverage_and_ratios(
+            z_new=z_new,
+            c_new=c_new,
+            traj_new=tr_new,
+            time_new=tm_new,
+            stats=stats,
+            z_hist=torch.cat([zh_diff_z, zh_same_zc, zh_orth_vy, zh_orth_wz], dim=0),
+            c_hist=torch.cat([ch_diff_z, ch_same_zc, ch_orth_vy, ch_orth_wz], dim=0),
+        )
+        self.assertEqual(res["metric_version"], "factorized_zc_v3")
+        self.assertAlmostEqual(res["q50_c"], 0.40, places=4)
+        self.assertAlmostEqual(res["q95_c"], 1.00, places=4)
+        w = res["w_hist"]
+        w_diff_z = float(w[0:100].mean().item())
+        w_same_zc = float(w[100:200].mean().item())
+        w_orth_vy = float(w[200:300].mean().item())
+        w_orth_wz = float(w[300:400].mean().item())
+        self.assertGreaterEqual(w_diff_z, 1.5, f"Different payload + same cmd MUST stay protected (>=1.5), got {w_diff_z:.3f}")
+        self.assertLess(w_same_zc, 0.5, f"Same payload + same cmd MUST unlock (<0.5), got {w_same_zc:.3f}")
+        self.assertGreaterEqual(w_orth_vy, 1.5, f"Same payload + orthogonal vy MUST stay protected (>=1.5), got {w_orth_vy:.3f}")
+        self.assertGreaterEqual(w_orth_wz, 1.5, f"Same payload + orthogonal wz MUST stay protected (>=1.5), got {w_orth_wz:.3f}")
+
+    def test_cross_chunk_knn_inv_density_upweights_scarce_subtrajectory_and_clamps_outliers(self) -> None:
+        """Mechanism M2 verification:
+          1. Excludes same `(orig_traj, rts_chunk_id)` & `+-50` frames so a scarce sub-action (e.g. 60 frames
+             at a distinct command) is automatically upweighted >= 2.5x over an 800-frame dense majority
+             without any task/direction prior.
+          2. Exact bit-identical weights across `(orig, mir)` twins via `pair_partner`.
+          3. Isolated extreme outlier is upper-clamped to `<= 5.0 * median(v)`.
+        """
+        gen = torch.Generator().manual_seed(909)
+        z_base = torch.randn((400, 16), generator=gen)
+        c_base = torch.randn((400, 3), generator=gen) * torch.tensor([0.5, 0.25, 0.5])
+        stats = fit_base_whitening_stats(z_base, c_base)
+
+        z_mu = torch.zeros(16)
+        z_mu[0] = 1.5
+        # 10 dense trajectories x 80 frames (800 orig frames) at cmd=[+0.6, 0, 0]
+        zd, cd, trd, tmd = _make_cluster(gen, 10, 80, z_mu, torch.tensor([+0.6, 0.0, 0.0]), z_scale=0.12, c_scale=0.05)
+        ckd = trd + 1
+        # 1 scarce trajectory x 60 frames at distinct cmd=[-0.4, 0, 0] (only ~7% of orig frames!)
+        zs, cs, trs, tms = _make_cluster(gen, 1, 60, z_mu, torch.tensor([-0.4, 0.0, 0.0]), z_scale=0.12, c_scale=0.05)
+        trs = trs + 10
+        cks = torch.full((60,), 101, dtype=torch.long)
+        # 1 extreme outlier trajectory x 20 frames far away in z_slow
+        z_out_mu = torch.zeros(16); z_out_mu[5] = 15.0
+        zo, co, tro, tmo = _make_cluster(gen, 1, 20, z_out_mu, torch.tensor([0.0, 0.5, 0.0]), z_scale=0.05, c_scale=0.02)
+        tro = tro + 11
+        cko = torch.full((20,), 202, dtype=torch.long)
+
+        z_o = torch.cat([zd, zs, zo], dim=0)
+        c_o = torch.cat([cd, cs, co], dim=0)
+        tr_o = torch.cat([trd, trs, tro], dim=0)
+        tm_o = torch.cat([tmd, tms, tmo], dim=0)
+        ck_o = torch.cat([ckd, cks, cko], dim=0)
+        half = int(z_o.shape[0])
+
+        # Build mir2x twins sharing orig_traj_ids & chunk_ids
+        z_m = z_o.clone()
+        c_m = c_o.clone(); c_m[:, 1:] = -c_m[:, 1:]
+        z_all = torch.cat([z_o, z_m], dim=0)
+        c_all = torch.cat([c_o, c_m], dim=0)
+        tr_all = torch.cat([tr_o, tr_o], dim=0)
+        tm_all = torch.cat([tm_o, tm_o], dim=0)
+        ck_all = torch.cat([ck_o, ck_o], dim=0)
+        partner = torch.cat([torch.arange(half, 2 * half), torch.arange(0, half)], dim=0)
+
+        v = compute_cross_chunk_knn_inv_density(
+            z_all,
+            c_all,
+            stats,
+            orig_traj_ids=tr_all,
+            time_ids=tm_all,
+            chunk_ids=ck_all,
+            pair_partner=partner,
+            k=16,
+            min_time_sep=50,
+            power=2.0,
+            clip_low_ratio=0.2,
+            clip_high_ratio=5.0,
+        )
+        # 1. Exact twin-pair symmetry
+        self.assertTrue(torch.equal(v[:half], v[half:]), "M2 weights must be bit-identical across (orig, mir) twins!")
+        # 2. Scarce sub-trajectory upweighted >= 2.5x vs dense majority
+        v_dense = float(v[:800].mean().item())
+        v_scarce = float(v[800:860].mean().item())
+        ratio = v_scarce / max(v_dense, 1e-8)
+        self.assertGreaterEqual(ratio, 2.5, f"Expected scarce/dense M2 ratio >= 2.5, got {ratio:.2f}")
+        # 3. Outlier upper clamp <= 5.0 * median
+        v_med = float(torch.quantile(v, 0.50).item())
+        self.assertLessEqual(float(v.max().item()), 5.0 * v_med + 1e-4)
 
 
 if __name__ == "__main__":

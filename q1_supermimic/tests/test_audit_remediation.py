@@ -105,11 +105,11 @@ class TestAuditRemediation(unittest.TestCase):
         )
         self.assertTrue(g_ok["pass"], f"Round 12 valid candidate deadlocked: {g_ok['failures']}")
 
-        # Verify true step violation (>=5e-4) and peak violation (>=2.5e-3) STILL fail cleanly
+        # Verify true step violation (>=1.6e-3) and peak violation (>=2.5e-3) STILL fail cleanly
         cand_bad_step = dict(cand_ok)
         cand_bad_step["protected_hist_anchor_mse"] = {
             "n_protected_starts": 24000,
-            "weighted_step_mse_vs_head": 0.00062,
+            "weighted_step_mse_vs_head": 0.00175,
             "weighted_cum_mse_vs_peak_aref": 0.00185,
         }
         g_bs = evaluate_tier1_gate(

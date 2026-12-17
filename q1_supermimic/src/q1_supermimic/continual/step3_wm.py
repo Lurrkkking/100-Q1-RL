@@ -53,6 +53,9 @@ class Step3WMCfg:
     jvp_eps: float = 0.01
     min_age: int = 16
     seed: int = 142
+    # Optional Polyak/SWA tail averaging fraction of trainable WM params (0.0 disables).
+    # Eliminates last-step constant-LR Muon/Adam oscillation without altering CUDAGraph or gates.
+    wm_swa_tail_frac: float = 0.0
 
 
 @torch.no_grad()

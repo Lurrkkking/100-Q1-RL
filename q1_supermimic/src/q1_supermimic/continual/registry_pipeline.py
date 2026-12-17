@@ -27,6 +27,7 @@ from __future__ import annotations
 import copy
 import gc
 import hashlib
+import inspect
 import json
 import math
 import multiprocessing as mp
@@ -42,7 +43,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -59,6 +60,7 @@ from q1_supermimic.algo.symmetry import (
 )
 from q1_supermimic.continual.fast_gpu_core import (
     WeightedStartPoolSpec,
+    _is_mir2x_pool,
     _rollout_wm_slow_fast as rollout_wm_slow_fast,
     preextract_pool_latents,
     step_counterfactual_equivariant_dynamics,
@@ -91,6 +93,7 @@ from q1_supermimic.continual.self_calibrated_anchor import (
     ORTH_CMD_METRIC_VERSION,
     apply_peak_aref_protection,
     build_mir2x_pair_partner,
+    compute_cross_chunk_knn_inv_density,
     compute_self_calibrated_coverage_and_ratios,
     fit_base_whitening_stats,
 )
@@ -117,6 +120,7 @@ class Step3WMCfg:
     jvp_eps: float = 0.01
     min_age: int = 16
     seed: int = 142
+    wm_swa_tail_frac: float = 0.0
 
 
 @torch.no_grad()
@@ -172,7 +176,7 @@ class _FastPPOWMCfg:
 
     num_envs: int = 4096
     horizon: int = 24
-    num_iterations: int = 60
+    num_iterations: int = 120
     critic_warmup_iters: int = 1
     critic_warmup_epochs: int = 8
     num_learning_epochs: int = 4
@@ -193,8 +197,10 @@ class _FastPPOWMCfg:
     lr_max: float = 2e-4
     max_actor_lr: float | None = 1e-4
     desired_kl: float | None = 0.008
+    desired_kl_prot: float = 0.008
+    desired_kl_act: float = 0.018
     schedule: str = "adaptive"
-    kl_mode: str = "max_sub"
+    kl_mode: str = "decoupled"
     entropy_coef: float = 0.0
     new_start_fraction: float = 0.15
     sim_rts_start_fraction: float = 0.35
@@ -734,14 +740,13 @@ def compute_static_aref_tensors(
     min_age: int = 16,
     device: str = "cpu",
     batch_size: int = 1024,
-    equivariant_project: bool = True,
+    equivariant_project: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
     """Compute deterministic clean offline `a_ref[B, T, 22] float32` and `aref_valid[B, T] bool`.
 
-    When `equivariant_project=True` (default), projects reference actions onto the bilateral
-    equivariant subspace `0.5 * (pi(obs) + mirror_act(pi(mirror_obs(obs))))` (zero extra FLOPs
-    on `mirror_augmented` 2x pools!), preserving coronal side-load compensation 100% while
-    eliminating non-equivariant random seed bias.
+    Defaults to `equivariant_project=False` (deployed raw `mu(x)` full-space anchor contract:
+    anchor strictly matches the raw policy deployed on hardware, eliminating `it=0` antisymmetric
+    projection shock). Pass `equivariant_project=True` only when explicitly requesting projection.
     """
     disable_tf32()
     prov = pool_dict.get("provenance", PROVENANCE_REAL_EST)
@@ -827,6 +832,7 @@ def persist_static_aref_into_pool_pt(
     ckpt_path: Path,
     min_age: int = 16,
     device: str = "cpu",
+    equivariant_project: bool = False,
 ) -> dict[str, Any]:
     """Persist `static_a_ref` (`[B, T, 22] float32`) directly inside a real bucket `.pt` file."""
     pool_pt_path = Path(pool_pt_path)
@@ -838,6 +844,7 @@ def persist_static_aref_into_pool_pt(
         ckpt_path=ckpt_path,
         min_age=min_age,
         device=device,
+        equivariant_project=equivariant_project,
     )
     pool_dict["static_a_ref"] = a_ref
     pool_dict["static_a_ref_valid"] = aref_valid
@@ -859,6 +866,7 @@ def save_static_aref_sidecar(
     ckpt_path: Path,
     min_age: int = 16,
     device: str = "cpu",
+    equivariant_project: bool = False,
 ) -> dict[str, Any]:
     """Compute & save sidecar `a_ref` for read-only shared base 72k simulation pools."""
     pool_dict = torch.load(pool_pt_path, map_location="cpu", weights_only=False)
@@ -869,6 +877,7 @@ def save_static_aref_sidecar(
         ckpt_path=ckpt_path,
         min_age=min_age,
         device=device,
+        equivariant_project=equivariant_project,
     )
     out_aref_pt = Path(out_aref_pt)
     out_aref_pt.parent.mkdir(parents=True, exist_ok=True)
@@ -1172,6 +1181,7 @@ def get_or_build_shared_old6_aref(
     cache_dir: Path | None = None,
     device: str = "cpu",
     ensure_m0_fn=None,
+    equivariant_project: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     """Persistently cache static M_0 `a_ref` sidecar on disk keyed by `(src_pt_sha, m0_ckpt_sha)`."""
     src_pt = Path(src_pt).resolve()
@@ -1180,7 +1190,8 @@ def get_or_build_shared_old6_aref(
     cdir.mkdir(parents=True, exist_ok=True)
     src_sha = sha256_short(src_pt)
     m0_sha = sha256_short(m0_ckpt)
-    cached_pt = cdir / f"static_aref_eqv1_{m0_sha}_{src_pt.stem}_{src_sha}.pt"
+    tag_prefix = "static_aref_eqv1" if equivariant_project else "static_aref_raw"
+    cached_pt = cdir / f"{tag_prefix}_{m0_sha}_{src_pt.stem}_{src_sha}.pt"
     if cached_pt.is_file():
         p_meta = torch.load(cached_pt, map_location="cpu", weights_only=False)
         meta = {
@@ -1202,6 +1213,7 @@ def get_or_build_shared_old6_aref(
         ckpt_path=m0_ckpt,
         min_age=16,
         device=device,
+        equivariant_project=equivariant_project,
     )
     meta["source"] = f"built_shared_cache:{cached_pt}"
     return cached_pt, meta
@@ -2332,6 +2344,32 @@ def ingest_npz_task(
 # 5. Graduation Helper (Persists Static a_ref Directly Inside Bucket .pt)
 # ---------------------------------------------------------------------------
 
+def apply_continuous_peak_aref_refresh(
+    old_aref: torch.Tensor,
+    new_aref: torch.Tensor,
+    p_overlap: torch.Tensor,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Continuous smooth raw `a_ref` overlap refresh (zero binary jump, zero two-zone threshold).
+
+        `a_ref_updated_i = (1.0 - p_overlap_i) * old_aref_i + p_overlap_i * new_aref_i`
+    """
+    old_f = old_aref.float()
+    new_f = new_aref.float()
+    p_ov = p_overlap.float().clamp(0.0, 1.0)
+    w_new = p_ov.unsqueeze(-1)
+    updated = (1.0 - w_new) * old_f + w_new * new_f
+    n_ref = int((p_ov > 0.5).sum().item())
+    n_keep = int((p_ov <= 0.5).sum().item())
+    n_blended = int((p_ov > 1e-6).sum().item())
+    stats = {
+        "n_refreshed": n_ref,
+        "n_preserved": n_keep,
+        "n_blended": n_blended,
+        "mean_p_overlap": round(float(p_ov.mean().item()), 5) if p_ov.numel() > 0 else 0.0,
+    }
+    return updated, stats
+
+
 def graduate_task_bucket(
     registry_path: Path,
     *,
@@ -2341,8 +2379,9 @@ def graduate_task_bucket(
     baseline_wm_h24: dict[str, Any] | None = None,
     device: str = "auto",
 ) -> dict[str, Any]:
-    """Graduate an active task bucket: embed `model_ckpt` static `a_ref` into its `.pt`,
-    advance `head_model` & `round_idx`, and register `model_policy_id` in `policy_lineage`.
+    """Graduate an active task bucket: embed raw `mu(x)` `static_a_ref` into its `.pt`,
+    backup historical buckets' pre-graduation `static_a_ref` for exact rollback, smoothly refresh
+    overlapping historical anchors, advance `head_model` & `round_idx`, and record lineage.
     """
     registry_path = Path(registry_path).resolve()
     registry = load_registry(registry_path)
@@ -2350,29 +2389,54 @@ def graduate_task_bucket(
         raise KeyError(f"Task {task_name!r} not in registry")
 
     bucket = registry["buckets"][task_name]
+    head = registry.get("head_model") or {}
     model_ckpt = Path(model_ckpt).resolve()
+
+    # Strict idempotency guard: never re-graduate or re-increment round_idx if already graduated or already head!
+    if str(bucket.get("role", "")) == "graduated" or str(head.get("policy_id", "")) == str(model_policy_id):
+        return {
+            "ok": True,
+            "idempotent_noop": True,
+            "task_name": task_name,
+            "mode": registry.get("mode", "bucketed"),
+            "round_idx": int(bucket.get("graduated_round_idx") or registry.get("round_idx", 0)),
+            "policy_id": str(bucket.get("graduated_policy_id") or head.get("policy_id") or model_policy_id),
+            "ckpt_path": str(bucket.get("graduated_model_ckpt") or head.get("ckpt_path") or model_ckpt),
+            "static_aref_meta": bucket.get("static_aref_meta"),
+            "peak_aref_updates": {},
+        }
+
     if not model_ckpt.is_file():
         raise FileNotFoundError(f"Graduation checkpoint missing: {model_ckpt}")
 
     eff_device = ("cuda:0" if torch.cuda.is_available() else "cpu") if device == "auto" else device
     is_task_free = str(registry.get("mode", "bucketed")).strip().lower() == "task_free"
+    prev_round_idx = int(registry.get("round_idx", 0))
+    new_round = prev_round_idx + 1
+    prev_head_model = copy.deepcopy(head)
+    work_dir = Path(registry.get("work_dir") or registry_path.parent).resolve()
+
     disable_tf32()
     bundle = load_policy_inference_bundle(model_ckpt, device=eff_device)
     aref_meta = persist_static_aref_into_pool_pt(
         Path(bucket["train_mir2x_pt"]),
         bundle,
-        ckpt_label=f"R{int(registry['round_idx']) + 1}_{model_policy_id}",
+        ckpt_label=f"R{new_round}_{model_policy_id}",
         ckpt_path=model_ckpt,
         min_age=16,
         device=eff_device,
+        equivariant_project=False,
     )
 
-    # Peak a_ref drift protection for historical batches in Task-Free self-calibrated mode:
-    # ONLY refresh a_ref where p_overlap_i > 0.5 (w_i < 1.0); strictly preserve a_ref where p_overlap_i <= 0.5!
+    # Smooth raw overlap refresh for historical batches with per-round `_static_aref` backup for exact rollback:
+    #   a_ref_updated_i = (1 - p_overlap_i) * a_ref_old_i + p_overlap_i * mu_new_raw_i
     peak_aref_updates: dict[str, Any] = {}
+    aref_backup_path: Path | None = None
     cov_cache_path = bucket.pop("pending_coverage_overlap_pt", None)
     if is_task_free and cov_cache_path and Path(str(cov_cache_path)).is_file():
         cov_payload = torch.load(str(cov_cache_path), map_location="cpu", weights_only=False)
+        pending_hist: list[tuple[str, dict[str, Any], Path, dict[str, Any], dict[str, Any]]] = []
+        backup_buckets: dict[str, dict[str, Any]] = {}
         for h_name, h_info in cov_payload.items():
             if h_name not in registry["buckets"] or h_name == task_name:
                 continue
@@ -2383,45 +2447,82 @@ def graduate_task_bucket(
             d_h = torch.load(h_pt, map_location="cpu", weights_only=False)
             if "static_a_ref" not in d_h or "static_a_ref_valid" not in d_h:
                 continue
+            p_ov = h_info["p_overlap"].float().clamp(0.0, 1.0)
+            if bool((p_ov > 1e-6).any().item()):
+                backup_buckets[h_name] = {
+                    "train_mir2x_pt": str(h_pt),
+                    "train_mir2x_sha256_short": hb.get("train_mir2x_sha256_short"),
+                    "static_a_ref": d_h["static_a_ref"].detach().cpu().clone(),
+                    "static_a_ref_valid": d_h["static_a_ref_valid"].detach().cpu().clone(),
+                    "static_a_ref_meta": copy.deepcopy(d_h.get("static_a_ref_meta", {})),
+                }
+                pending_hist.append((h_name, hb, h_pt, d_h, h_info))
+            else:
+                peak_aref_updates[h_name] = {
+                    "n_refreshed": 0,
+                    "n_preserved": int(p_ov.numel()),
+                    "n_blended": 0,
+                    "mean_p_overlap": 0.0,
+                }
+
+        # Persist atomic pre-graduation backup BEFORE mutating any historical `.pt` file!
+        if backup_buckets:
+            bak_dir = work_dir / "aref_backups"
+            bak_dir.mkdir(parents=True, exist_ok=True)
+            aref_backup_path = bak_dir / f"before_r{new_round}_{task_name}.pt"
+            bak_tmp = aref_backup_path.with_suffix(".pt.tmp")
+            torch.save(
+                {
+                    "round_idx_before": prev_round_idx,
+                    "round_idx_after": new_round,
+                    "task_name": task_name,
+                    "policy_id": str(model_policy_id),
+                    "head_model_before": prev_head_model,
+                    "buckets": backup_buckets,
+                    "created_utc": _utc_now(),
+                },
+                bak_tmp,
+            )
+            os.replace(bak_tmp, aref_backup_path)
+
+        for h_name, hb, h_pt, d_h, h_info in pending_hist:
             old_aref = d_h["static_a_ref"].float()
             old_valid = d_h["static_a_ref_valid"].bool()
             bb_h = h_info["bb"].long()
             tt_h = h_info["tt"].long()
-            p_ov = h_info["p_overlap"].float()
-            n_refresh = int((p_ov > 0.5).sum().item())
-            n_keep = int((p_ov <= 0.5).sum().item())
-            if n_refresh > 0:
-                new_aref_full, _, _ = compute_static_aref_tensors(
-                    bundle,
-                    d_h,
-                    ckpt_label=f"R{int(registry['round_idx']) + 1}_{model_policy_id}",
-                    ckpt_path=model_ckpt,
-                    min_age=16,
-                    device=eff_device,
-                )
-                old_sel = old_aref[bb_h, tt_h]
-                new_sel = new_aref_full[bb_h, tt_h]
-                merged_sel, n_ref_actual, n_keep_actual = apply_peak_aref_protection(
-                    old_sel, new_sel, p_ov, overlap_threshold=0.5
-                )
-                n_refresh, n_keep = int(n_ref_actual), int(n_keep_actual)
-                updated_full = old_aref.clone()
-                updated_full[bb_h, tt_h] = merged_sel
-                d_h["static_a_ref"] = updated_full
-                d_h["static_a_ref_valid"] = old_valid
-                meta_h = dict(d_h.get("static_a_ref_meta", {}))
-                meta_h["last_peak_protected_refresh_policy"] = str(model_policy_id)
-                meta_h["last_peak_protected_n_refreshed"] = n_refresh
-                meta_h["last_peak_protected_n_preserved"] = n_keep
-                d_h["static_a_ref_meta"] = meta_h
-                tmp_h = h_pt.with_suffix(".pt.tmp")
-                torch.save(d_h, tmp_h)
-                tmp_h.replace(h_pt)
-                hb["train_mir2x_sha256_short"] = sha256_short(h_pt)
-                hb["updated_utc"] = _utc_now()
-            peak_aref_updates[h_name] = {"n_refreshed": n_refresh, "n_preserved": n_keep}
+            p_ov = h_info["p_overlap"].float().clamp(0.0, 1.0)
+            old_sel = old_aref[bb_h, tt_h]
+            new_aref_full, _, _ = compute_static_aref_tensors(
+                bundle,
+                d_h,
+                ckpt_label=f"R{new_round}_{model_policy_id}",
+                ckpt_path=model_ckpt,
+                min_age=16,
+                device=eff_device,
+                equivariant_project=False,
+            )
+            new_sel = new_aref_full[bb_h, tt_h]
+            merged_sel, blend_stats = apply_continuous_peak_aref_refresh(old_sel, new_sel, p_ov)
+            updated_full = old_aref.clone()
+            updated_full[bb_h, tt_h] = merged_sel
+            d_h["static_a_ref"] = updated_full
+            d_h["static_a_ref_valid"] = old_valid
+            meta_h = dict(d_h.get("static_a_ref_meta", {}))
+            meta_h["equivariant_projected"] = False
+            meta_h["last_peak_protected_refresh_policy"] = str(model_policy_id)
+            meta_h["last_peak_protected_refresh_mode"] = "continuous_raw_v4"
+            meta_h["last_peak_protected_n_refreshed"] = int(blend_stats["n_refreshed"])
+            meta_h["last_peak_protected_n_preserved"] = int(blend_stats["n_preserved"])
+            meta_h["last_peak_protected_n_blended"] = int(blend_stats["n_blended"])
+            d_h["static_a_ref_meta"] = meta_h
+            tmp_h = h_pt.with_suffix(".pt.tmp")
+            torch.save(d_h, tmp_h)
+            os.replace(tmp_h, h_pt)
+            hb["train_mir2x_sha256_short"] = sha256_short(h_pt)
+            hb["static_aref_meta"] = meta_h
+            hb["updated_utc"] = _utc_now()
+            peak_aref_updates[h_name] = blend_stats
 
-    new_round = int(registry["round_idx"]) + 1
     ckpt_sha = sha256_file(model_ckpt)
     bucket["role"] = "graduated"
     bucket["static_aref_embedded"] = bool(aref_meta is not None)
@@ -2429,6 +2530,8 @@ def graduate_task_bucket(
     bucket["graduated_model_ckpt"] = str(model_ckpt)
     bucket["graduated_policy_id"] = str(model_policy_id)
     bucket["graduated_round_idx"] = new_round
+    if aref_backup_path is not None:
+        bucket["graduation_aref_backup_pt"] = str(aref_backup_path)
     if baseline_wm_h24 is not None:
         bucket["baseline_wm_h24"] = baseline_wm_h24
     elif bucket.get("pending_wm_h24_baseline") is not None:
@@ -2455,6 +2558,8 @@ def graduate_task_bucket(
         "round_idx": new_round,
         "policy_id": str(model_policy_id),
         "ckpt_path": str(model_ckpt),
+        "head_model_before": prev_head_model,
+        "aref_backup_path": str(aref_backup_path) if aref_backup_path is not None else None,
         "static_aref_n_valid": aref_meta["n_valid_starts"] if aref_meta else 0,
     })
     save_registry(registry_path, registry)
@@ -2466,7 +2571,132 @@ def graduate_task_bucket(
         "policy_id": str(model_policy_id),
         "ckpt_path": str(model_ckpt),
         "static_aref_meta": aref_meta,
+        "aref_backup_path": str(aref_backup_path) if aref_backup_path is not None else None,
         "peak_aref_updates": peak_aref_updates,
+    }
+
+
+def rollback_to_round(
+    registry_path: Path,
+    target_round_idx: int,
+) -> dict[str, Any]:
+    """Roll back `continual_registry.json` AND bit-identically restore historical pools' `.pt`
+    `static_a_ref` tensors by replaying per-round `aref_backups` in reverse chronological order.
+    """
+    registry_path = Path(registry_path).resolve()
+    registry = load_registry(registry_path)
+    cur_round = int(registry.get("round_idx", 0))
+    target_r = int(target_round_idx)
+    if target_r < 0 or target_r > cur_round:
+        raise ValueError(f"Invalid target_round_idx={target_r}; current round_idx={cur_round}")
+    if target_r == cur_round:
+        return {
+            "ok": True,
+            "noop": True,
+            "from_round_idx": cur_round,
+            "round_idx": cur_round,
+            "head_policy_id": str((registry.get("head_model") or {}).get("policy_id") or ""),
+            "restored_buckets": [],
+            "removed_buckets": [],
+        }
+
+    # Replay pre-graduation `_static_aref` backups strictly in reverse round order
+    grad_events = [
+        ev
+        for ev in (registry.get("history") or [])
+        if str(ev.get("event", "")) == "graduate" and int(ev.get("round_idx", 0)) > target_r
+    ]
+    grad_events.sort(key=lambda ev: int(ev.get("round_idx", 0)), reverse=True)
+
+    restored_buckets: set[str] = set()
+    restored_head: dict[str, Any] | None = None
+    for ev in grad_events:
+        if int(ev.get("round_idx", 0)) == target_r + 1 and isinstance(ev.get("head_model_before"), dict):
+            restored_head = copy.deepcopy(ev["head_model_before"])
+        bak_p_str = ev.get("aref_backup_path")
+        if not bak_p_str:
+            tname = str(ev.get("task_name", ""))
+            bak_p_str = (registry.get("buckets", {}).get(tname) or {}).get("graduation_aref_backup_pt")
+        if bak_p_str and Path(str(bak_p_str)).is_file():
+            bak = torch.load(str(bak_p_str), map_location="cpu", weights_only=False)
+            if int(bak.get("round_idx_before", -1)) == target_r and isinstance(bak.get("head_model_before"), dict):
+                restored_head = copy.deepcopy(bak["head_model_before"])
+            for h_name, snap in (bak.get("buckets") or {}).items():
+                hb = registry.get("buckets", {}).get(h_name)
+                h_pt = Path(str(snap.get("train_mir2x_pt") or (hb.get("train_mir2x_pt") if hb else "")))
+                if not h_pt.is_file():
+                    continue
+                d_h = torch.load(h_pt, map_location="cpu", weights_only=False)
+                d_h["static_a_ref"] = snap["static_a_ref"].detach().cpu().clone()
+                d_h["static_a_ref_valid"] = snap["static_a_ref_valid"].detach().cpu().clone()
+                d_h["static_a_ref_meta"] = copy.deepcopy(snap.get("static_a_ref_meta", {}))
+                tmp_h = h_pt.with_suffix(".pt.tmp")
+                torch.save(d_h, tmp_h)
+                os.replace(tmp_h, h_pt)
+                if hb is not None:
+                    hb["train_mir2x_sha256_short"] = sha256_short(h_pt)
+                    hb["static_aref_meta"] = copy.deepcopy(d_h["static_a_ref_meta"])
+                    hb["updated_utc"] = _utc_now()
+                restored_buckets.add(str(h_name))
+
+    # Remove graduated buckets with graduated_round_idx > target_r (and ungraduated active buckets)
+    removed_buckets: list[str] = []
+    for bname in list((registry.get("buckets") or {}).keys()):
+        binfo = registry["buckets"][bname]
+        role = str(binfo.get("role", ""))
+        if role == "active":
+            registry["buckets"].pop(bname, None)
+            removed_buckets.append(bname)
+        elif role == "graduated" and int(binfo.get("graduated_round_idx", 0)) > target_r:
+            registry["buckets"].pop(bname, None)
+            removed_buckets.append(bname)
+
+    if restored_head is None:
+        if target_r == 0:
+            bm = copy.deepcopy(registry.get("base_model") or {})
+            bm["round_idx"] = 0
+            restored_head = bm
+        else:
+            for bname, binfo in (registry.get("buckets") or {}).items():
+                if str(binfo.get("role", "")) == "graduated" and int(binfo.get("graduated_round_idx", -1)) == target_r:
+                    ckpt_p = Path(str(binfo.get("graduated_model_ckpt") or ""))
+                    restored_head = {
+                        "policy_id": str(binfo.get("graduated_policy_id") or ""),
+                        "ckpt_path": str(ckpt_p),
+                        "ckpt_sha256": sha256_file(ckpt_p) if ckpt_p.is_file() else "",
+                        "round_idx": target_r,
+                        "graduated_from_task": bname,
+                        "created_utc": _utc_now(),
+                    }
+                    break
+    if restored_head is None:
+        raise RuntimeError(f"Could not resolve head_model for target_round_idx={target_r}")
+
+    prm = registry.get("policy_round_map")
+    if isinstance(prm, dict):
+        for pid in [k for k, r in prm.items() if int(r) > target_r]:
+            prm.pop(pid, None)
+
+    registry["round_idx"] = target_r
+    registry["head_model"] = restored_head
+    registry.setdefault("history", []).append({
+        "event": "rollback",
+        "utc": _utc_now(),
+        "from_round_idx": cur_round,
+        "to_round_idx": target_r,
+        "head_policy_id": str(restored_head.get("policy_id") or ""),
+        "restored_buckets": sorted(restored_buckets),
+        "removed_buckets": sorted(removed_buckets),
+    })
+    save_registry(registry_path, registry)
+    return {
+        "ok": True,
+        "noop": False,
+        "from_round_idx": cur_round,
+        "round_idx": target_r,
+        "head_policy_id": str(restored_head.get("policy_id") or ""),
+        "restored_buckets": sorted(restored_buckets),
+        "removed_buckets": sorted(removed_buckets),
     }
 
 
@@ -2509,16 +2739,16 @@ def fit_and_persist_base_whitening_stats(
     half_cap = max(1, int(max_per_pool) // 2)
 
     for p in pools_in:
-        if not (hasattr(p, "_pre_z_slow") and hasattr(p, "_pre_z_slow_mir")):
+        b_tot = int(p.state_57.shape[0])
+        is_mir2x = bool(getattr(p, "_is_mirrored_2x", False)) and (b_tot >= 2) and (b_tot % 2 == 0)
+        if not hasattr(p, "_pre_z_slow") or (not is_mir2x and not hasattr(p, "_pre_z_slow_mir")):
             preextract_pool_latents(
-                p, m0_bundle.history_encoder, m0_bundle.fast_encoder, min_age=16, include_mirror=True
+                p, m0_bundle.history_encoder, m0_bundle.fast_encoder, min_age=16, include_mirror=(not is_mir2x)
             )
         bb, tt = p.valid_bptt_starts(64, respect_valid=True)
         if int(bb.numel()) < 64:
             bb, tt = p.valid_bptt_starts(16, respect_valid=True)
 
-        b_tot = int(p.state_57.shape[0])
-        is_mir2x = bool(getattr(p, "_is_mirrored_2x", False)) and (b_tot >= 2) and (b_tot % 2 == 0)
         if is_mir2x:
             n_orig_tr = b_tot // 2
             orig_m = bb < n_orig_tr
@@ -2537,7 +2767,11 @@ def fit_and_persist_base_whitening_stats(
 
         z_o = p._pre_z_slow[bb_o, tt_o].float().to(device)  # type: ignore[attr-defined]
         c_o = p.command[bb_o, tt_o].float().to(device)
-        z_m = p._pre_z_slow_mir[bb_o, tt_o].float().to(device)  # type: ignore[attr-defined]
+        if is_mir2x:
+            bb_m = torch.where(bb_o < n_orig_tr, bb_o + n_orig_tr, bb_o - n_orig_tr)
+            z_m = p._pre_z_slow[bb_m, tt_o].float().to(device)  # type: ignore[attr-defined]
+        else:
+            z_m = p._pre_z_slow_mir[bb_o, tt_o].float().to(device)  # type: ignore[attr-defined]
         c_m = mirror_q1_command(c_o)
         # Share identical orig trajectory ID across (orig, mir) twins so cross-traj floor excludes self-mirror!
         tr_o = (bb_o.long().to(device) % max(n_orig_tr, 1)) + traj_off
@@ -2563,7 +2797,7 @@ def fit_and_persist_base_whitening_stats(
         c_cmd_unloaded=c_unl,
         traj_ids_unloaded=tr_unl,
         time_ids_unloaded=ti_unl,
-        k=16,
+        k=1,
     )
     d_stats = stats.to_dict()
     d_stats["includes_nominal_anchor"] = has_nom
@@ -2572,6 +2806,589 @@ def fit_and_persist_base_whitening_stats(
     registry["base_whitening_stats"] = d_stats
     save_registry(registry_path, registry)
     return stats
+
+
+def build_wm100_balanced_pool_specs(
+    old6_gt_wm_pool: Any,
+    old6_rts_wm_pool: Any,
+    nominal_pools: Sequence[tuple[str, Any, float]],
+    active_train_pool: Any,
+    hist_wm_entries: Sequence[tuple[str, Any, float]],
+    *,
+    degraded_boost_names: set[str] | None = None,
+    degraded_boost_factor: float = 2.5,
+    hist_utilizations: Mapping[str, float] | None = None,
+) -> tuple[list[tuple[Any, float]], dict[str, Any]]:
+    """Build margin-aware anti-forgetting balanced mixture for WM100 supervised dynamics training.
+
+    Capacity scaling (`P_new = 0.12` for `K_hist >= 1`):
+      - K_hist == 0: P_base = 0.85, P_new = 0.15, P_hist = 0.00
+      - K_hist == 1: P_base = 0.75, P_new = 0.12, P_hist = 0.13
+      - K_hist >= 2: P_hist = min(0.42, max(0.16, 0.048 * K_hist)), P_new = 0.12, P_base = 1 - P_new - P_hist.
+        During annealing boost (`len(boosted_names) >= 1`), allows borrowing extra budget from `P_base`
+        up to `P_hist <= 0.48` while strictly preserving `P_new = 0.12` and `P_base >= 0.40`.
+
+    Inside `P_hist`:
+      - Base share: `0.5 / K_hist + 0.5 * v_k / sum(v)`.
+      - 0-step margin urgency multiplier (for buckets with `u_b > 0.88`, where
+        `u_b = max(lv_0 / lv_limit, pitch_0 / pitch_limit)`):
+          `urgency_b = 1.0 + clip((u_b - 0.88) / max(1.02 - u_b, 0.03), 0.0, 3.0)`
+      - Optional annealing boost (`degraded_boost_factor`) on `degraded_boost_names`.
+      - Exact simplex floor projection guaranteeing every bucket `w_k >= 0.45 * P_hist / K_hist`
+        and `sum(w_k) == P_hist`.
+    """
+    k_hist = len(hist_wm_entries)
+    boosted_names = sorted(b for b, _, _ in hist_wm_entries if degraded_boost_names and b in degraded_boost_names)
+    if k_hist == 0:
+        p_base_wm, p_new_wm, p_hist_wm = 0.85, 0.15, 0.0
+    elif k_hist == 1:
+        p_base_wm, p_new_wm, p_hist_wm = 0.75, 0.12, 0.13
+    else:
+        p_new_wm = 0.12
+        p_hist_wm = min(0.42, max(0.16, 0.048 * float(k_hist)))
+        p_base_wm = 1.0 - p_new_wm - p_hist_wm
+        if len(boosted_names) >= 1:
+            # Draw extra replay budget from P_base up to P_hist <= 0.48, keeping P_base >= 0.40 & P_new = 0.12.
+            extra_hist = min(0.10, 0.03 * float(len(boosted_names)))
+            extra_hist = min(extra_hist, max(0.0, 0.48 - p_hist_wm), max(0.0, p_base_wm - 0.40))
+            p_hist_wm += extra_hist
+            p_base_wm -= extra_hist
+
+    if nominal_pools:
+        w_gt_wm = 0.45 * p_base_wm
+        w_rts_wm = 0.45 * p_base_wm
+        w_nom_wm = (0.10 * p_base_wm) / len(nominal_pools)
+    else:
+        w_gt_wm = 0.50 * p_base_wm
+        w_rts_wm = 0.50 * p_base_wm
+        w_nom_wm = 0.0
+
+    specs: list[tuple[Any, float]] = [
+        (old6_gt_wm_pool, w_gt_wm),
+        (old6_rts_wm_pool, w_rts_wm),
+    ]
+    for _, ep, _ in nominal_pools:
+        specs.append((ep, w_nom_wm))
+    specs.append((active_train_pool, p_new_wm))
+
+    wm_hist_weights: dict[str, float] = {}
+    wm_hist_utils: dict[str, float] = {}
+    wm_hist_urgency: dict[str, float] = {}
+    min_bucket_floor = 0.0
+    if k_hist > 0:
+        vols = [max(float(v), 0.0) for _, _, v in hist_wm_entries]
+        v_sum = sum(vols)
+        raw_shares: list[float] = []
+        for (bname, _, _), vk in zip(hist_wm_entries, vols):
+            v_frac = (vk / v_sum) if v_sum > 1e-8 else (1.0 / float(k_hist))
+            share = 0.5 / float(k_hist) + 0.5 * v_frac
+            u_b = float(hist_utilizations.get(bname, 0.0)) if hist_utilizations else 0.0
+            if u_b > 0.88:
+                urgency = 1.0 + max(0.0, min(3.0, (u_b - 0.88) / max(1.02 - u_b, 0.03)))
+            else:
+                urgency = 1.0
+            wm_hist_utils[bname] = round(u_b, 5)
+            wm_hist_urgency[bname] = round(urgency, 4)
+            share *= urgency
+            if degraded_boost_names and bname in degraded_boost_names:
+                share *= float(degraded_boost_factor)
+            raw_shares.append(share)
+
+        # Exact simplex projection guaranteeing norm_shares[k] >= 0.45 / K_hist and sum == 1.0
+        floor_s = 0.45 / float(k_hist)
+        min_bucket_floor = p_hist_wm * floor_s
+        free = list(range(k_hist))
+        fixed: dict[int, float] = {}
+        while True:
+            rem = max(0.0, 1.0 - sum(fixed.values()))
+            free_sum = sum(raw_shares[i] for i in free)
+            new_fixed = []
+            for i in free:
+                val = rem * (raw_shares[i] / free_sum if free_sum > 1e-12 else 1.0 / float(len(free)))
+                if val < floor_s - 1e-12:
+                    new_fixed.append(i)
+            if not new_fixed:
+                norm_shares = [0.0] * k_hist
+                for i, fv in fixed.items():
+                    norm_shares[i] = fv
+                for i in free:
+                    norm_shares[i] = rem * (raw_shares[i] / free_sum if free_sum > 1e-12 else 1.0 / float(len(free)))
+                break
+            for i in new_fixed:
+                fixed[i] = floor_s
+                free.remove(i)
+
+        for (bname, ep, _), sh in zip(hist_wm_entries, norm_shares):
+            wk = p_hist_wm * sh
+            specs.append((ep, wk))
+            wm_hist_weights[bname] = round(wk, 5)
+
+    summary = {
+        "scheme": "wm_balanced_replay_v2",
+        "P_base": round(p_base_wm, 4),
+        "P_new": round(p_new_wm, 4),
+        "P_hist": round(p_hist_wm, 4),
+        "w_active_new": round(p_new_wm, 5),
+        "w_hist_batches": wm_hist_weights,
+        "boosted_degraded_batches": boosted_names,
+        "hist_utilizations": wm_hist_utils,
+        "hist_urgency_multipliers": wm_hist_urgency,
+        "min_bucket_floor": round(min_bucket_floor, 5),
+    }
+    return specs, summary
+
+
+def build_task_free_anchor_specs(
+    old6_gt_pool: Any,
+    old6_rts_pool: Any,
+    nominal_pools: Sequence[tuple[str, Any, float]],
+    *,
+    p_prot: float,
+    hist_anc_parts: Sequence[tuple[Any, ...]],
+    bucket_mean_w: Mapping[str, float] | None = None,
+    dual_stake_beta: float = 0.5,
+) -> tuple[list[WeightedStartPoolSpec], dict[str, Any]]:
+    """Build decoupled full-stiffness PPO anchor specs with balanced protection-degree quotas.
+
+    - Cold-start / no protected history (`P_prot <= 1e-6` or empty protected historical samples):
+        100% Base slot (`old6_gt/rts/nom`) with `anchor_weights = 2.0`, `anchor_batch = 512`.
+    - With protected history (`P_prot > 1e-6` and non-empty protected historical samples):
+        50% Base slot + 50% Protected Hist slot, both with `anchor_weights = 4.0`, `anchor_batch = 1024`.
+      Inside the 50% Protected Hist slot (`K_p` buckets), bucket weights are normalized by
+        `raw_k = (1.0 / K_p) * mean_w_i[k]` (independent of raw frame count `n_starts` / `pr_sum`),
+      so large 27k-frame batches never dilute smaller aged buckets.
+      Each `anc_prot:*` spec attaches `dual_stake_beta` (default `0.5`) for paired equivariant
+      origin-restoring anchor targets with zero `it=0` antisymmetric shock.
+    """
+    valid_hist = [h for h in hist_anc_parts if float(h[5]) > 1e-6]
+    tot_pr_hist = sum(float(h[5]) for h in valid_hist)
+    has_prot_anc = bool(float(p_prot) > 1e-6 and len(valid_hist) > 0 and tot_pr_hist > 1e-6)
+
+    if nominal_pools:
+        base_gt_frac = 0.45
+        base_rts_frac = 0.45
+        base_nom_each = 0.10 / len(nominal_pools)
+    else:
+        base_gt_frac = 0.50
+        base_rts_frac = 0.50
+        base_nom_each = 0.0
+
+    base_slot_total = 0.50 if has_prot_anc else 1.00
+    base_stiff_target = 2.0
+    base_anchor_val = base_stiff_target / base_slot_total  # 4.0 when has_prot_anc, 2.0 cold-start
+    anchor_batch = 1024 if has_prot_anc else 512
+
+    anchor_specs: list[WeightedStartPoolSpec] = [
+        WeightedStartPoolSpec("old6_gt", old6_gt_pool, base_slot_total * base_gt_frac, anchor_weights=base_anchor_val),
+        WeightedStartPoolSpec("old6_rts", old6_rts_pool, base_slot_total * base_rts_frac, anchor_weights=base_anchor_val),
+    ]
+    for bname, ep, _ in nominal_pools:
+        anchor_specs.append(
+            WeightedStartPoolSpec(f"nom:{bname}", ep, base_slot_total * base_nom_each, anchor_weights=base_anchor_val)
+        )
+
+    prot_bucket_shares: dict[str, float] = {}
+    eff_beta = float(max(0.0, min(1.0, dual_stake_beta)))
+    k_eff_prot = 0.0
+    prot_stiff_eff = 0.0
+    prot_anchor_val = 0.0
+    if has_prot_anc:
+        k_p = len(valid_hist)
+        mws: list[float] = []
+        raw_q: list[float] = []
+        for h in valid_hist:
+            bname = str(h[0])
+            if bucket_mean_w is not None and bname in bucket_mean_w:
+                mw = max(0.0, float(bucket_mean_w[bname]))
+            elif len(h) >= 7:
+                mw = max(0.0, float(h[6]))
+            else:
+                mw = 1.0
+            mws.append(mw)
+            raw_q.append((1.0 / float(k_p)) * mw)
+        # Compensate 1/K_eff_prot bucket-dilution inside the 50% P_prot slot and dual-stake `beta`
+        # spring attenuation toward `a_grad_eq`, smoothly capped at `20.0` (~0.0116 KL-equiv at std=0.08)
+        # so multi-round (10~30+) protected buckets pull back toward their graduated origin without
+        # exploding anchor gradients or starving active-batch plasticity.
+        k_eff_prot = sum(mws) / 2.0
+        beta_comp = max(eff_beta, 0.25) if eff_beta > 0.0 else 1.0
+        prot_stiff_eff = min(20.0, max(base_stiff_target, base_stiff_target * k_eff_prot / beta_comp))
+        prot_anchor_val = prot_stiff_eff / 0.50
+        q_sum = sum(raw_q)
+        for h, rq in zip(valid_hist, raw_q):
+            bname, ep, bb_h, tt_h, pr_mass = h[0], h[1], h[2], h[3], h[4]
+            b_share = (rq / q_sum) if q_sum > 1e-12 else (1.0 / float(k_p))
+            prot_bucket_shares[str(bname)] = round(b_share, 5)
+            anchor_specs.append(
+                WeightedStartPoolSpec(
+                    f"anc_prot:{bname}",
+                    ep,
+                    0.50 * b_share,
+                    sample_probs=pr_mass,
+                    anchor_weights=prot_anchor_val,
+                    bb=bb_h,
+                    tt=tt_h,
+                    dual_stake_beta=eff_beta,
+                )
+            )
+
+    anchor_val_meta = max(base_anchor_val, prot_anchor_val) if has_prot_anc else base_anchor_val
+    meta = {
+        "has_prot_anc": has_prot_anc,
+        "anchor_weight": round(anchor_val_meta, 4),
+        "anchor_batch": anchor_batch,
+        "base_slot_fraction": base_slot_total,
+        "prot_slot_fraction": 0.50 if has_prot_anc else 0.0,
+        "base_anchor_effective_stiffness": round(base_slot_total * base_anchor_val, 4),
+        "prot_anchor_effective_stiffness": round(prot_stiff_eff, 4),
+        "total_anchor_effective_stiffness": round(base_slot_total * base_anchor_val + prot_stiff_eff, 4),
+        "prot_anchor_k_eff": round(k_eff_prot, 4),
+        "prot_anchor_bucket_shares": prot_bucket_shares,
+        "prot_anchor_bucket_weighting": "uniform_x_mean_w",
+        "prot_anchor_dual_stake_beta": eff_beta,
+    }
+    return anchor_specs, meta
+
+
+def _snapshot_wm_bundle_state(bundle) -> dict[str, dict[str, torch.Tensor]]:
+    """Snapshot trainable WM modules (`dynamics`, `latent_dynamics`, `history_encoder`, `fast_encoder`)."""
+    snap: dict[str, dict[str, torch.Tensor]] = {}
+    for attr in ("dynamics", "latent_dynamics", "history_encoder", "fast_encoder"):
+        mod = getattr(bundle, attr, None)
+        if mod is not None:
+            snap[attr] = {k: v.detach().clone() for k, v in mod.state_dict().items()}
+    return snap
+
+
+def _restore_wm_bundle_state(bundle, snap: dict[str, dict[str, torch.Tensor]]) -> None:
+    """Restore snapshotted WM module weights in-place before an annealing retry."""
+    for attr, sd in snap.items():
+        mod = getattr(bundle, attr, None)
+        if mod is not None:
+            mod.load_state_dict({k: v.clone() for k, v in sd.items()}, strict=True)
+
+
+def _compute_wm_h24_utilizations(
+    cur_wm: Mapping[str, Mapping[str, float]],
+    graduated_wm_baselines: Mapping[str, Mapping[str, float]],
+    wm_degrade_limit_frac: float,
+    wm_degrade_abs_floor: float,
+) -> dict[str, float]:
+    utils: dict[str, float] = {}
+    for gt, base in graduated_wm_baselines.items():
+        cur_m = cur_wm.get(gt)
+        if not cur_m or not base:
+            continue
+        u_b = 0.0
+        for metric in ("lin_vel", "pitch_deg_cum_rmse"):
+            bval = float(base.get(metric, 0.0))
+            if bval > 1e-8:
+                lim_val = bval * (1.0 + float(wm_degrade_limit_frac)) + float(wm_degrade_abs_floor)
+                cval = float(cur_m.get(metric, 0.0))
+                u_b = max(u_b, cval / max(lim_val, 1e-8))
+        utils[str(gt)] = u_b
+    return utils
+
+
+def run_wm100_with_self_healing_annealing(
+    cur_bundle,
+    *,
+    build_specs_fn,
+    train_wm_fn,
+    drift_eval_fn,
+    grad_wm_eval_fn,
+    it0_sim_fn,
+    graduated_wm_baselines: dict[str, dict[str, float]],
+    prot_drift_eval_fn=None,
+    wm_degrade_limit_frac: float = 0.10,
+    wm_degrade_abs_floor: float = 0.002,
+    actor0_sim_trigger_mse: float = 5e-5,
+    actor0_hard_mse_limit: float = 2.5e-4,
+    actor0_prot_mse_limit: float = 5e-5,
+    degraded_boost_factor: float = 2.5,
+    wm_degraded_boost_factor: float = 3.5,
+    wm_swa_tail_frac: float = 0.40,
+    init_grad_wm_h24: dict[str, dict[str, float]] | None = None,
+) -> dict[str, Any]:
+    """Run WM100 with failure-type-branched self-healing annealing & 0-step margin-aware replay.
+
+    - 0-step: measures each historical bucket's initial error utilization `u_b = max(lv_0/lv_lim, pitch_0/pitch_lim)`
+      and passes it into `build_specs_fn` so Attempt 1 immediately protects tight-margin buckets.
+    - Attempt 1: `slow_enc_lr_scale = 0.1`, `wm_lr = 1e-4`, `wm_steps = 100`.
+    - Branch A (pure `wm_holdout` degradation; NO `actor0_prot_fail / actor0_old_fail / sim_fail`):
+        NEVER freezes SlowEncoder (`slow_lr=0.0`). Routes directly to:
+          - Attempt 2: `slow_enc_lr_scale = 0.05`, `wm_lr = 6e-5`, `wm_steps = 100`
+          - Attempt 3: `slow_enc_lr_scale = 0.03`, `wm_lr = 4e-5`, `wm_steps = 80`
+        boosting ONLY buckets degraded during `slow_lr > 0` attempts or with `u_b > 0.98` by `3.5x`.
+    - Branch B (`actor0_prot_fail / actor0_old_fail / sim_fail`):
+        Freezes SlowEncoder:
+          - Attempt 2: `slow_enc_lr_scale = 0.0`, `wm_lr = 4e-5`, `wm_steps = 80`
+          - Attempt 3: `slow_enc_lr_scale = 0.0`, `wm_lr = 1.5e-5`, `wm_steps = 50`
+        NEVER adds collateral WM buckets degraded during `slow_lr == 0.0` attempts into `boosted`.
+    """
+    wm_init_state = _snapshot_wm_bundle_state(cur_bundle)
+
+    # 0-step utilization measurement before any WM gradient step
+    t_init0 = time.time()
+    init_grad_wm = dict(init_grad_wm_h24) if init_grad_wm_h24 is not None else grad_wm_eval_fn(cur_bundle)
+    it0_gate_s = time.time() - t_init0
+    init_utilizations = _compute_wm_h24_utilizations(
+        init_grad_wm, graduated_wm_baselines, wm_degrade_limit_frac, wm_degrade_abs_floor
+    )
+    high_util_init_buckets = {gt for gt, u_b in init_utilizations.items() if u_b > 0.98}
+
+    # Backward-compatible invocation for legacy 2-arg `build_specs_fn(boost, fac)` callbacks
+    try:
+        _sig = inspect.signature(build_specs_fn)
+        _accepts_utils = (
+            "hist_utilizations" in _sig.parameters
+            or len(_sig.parameters) >= 3
+            or any(pr.kind == inspect.Parameter.VAR_KEYWORD for pr in _sig.parameters.values())
+        )
+    except (TypeError, ValueError):
+        _accepts_utils = False
+
+    def _call_build_specs(boost_set: set[str] | None, boost_fac: float):
+        if _accepts_utils:
+            return build_specs_fn(boost_set, boost_fac, hist_utilizations=init_utilizations)
+        return build_specs_fn(boost_set, boost_fac)
+
+    queue: list[dict[str, Any]] = [
+        {"attempt": 1, "slow_enc_lr_scale": 0.1, "wm_lr": 1e-4, "wm_steps": 100, "boost_degraded": False, "branch": "initial"},
+    ]
+
+    wm_attempts: list[dict[str, Any]] = []
+    # Track degraded buckets STRICTLY from `slow_lr > 0` attempts (never polluted by `slow_lr == 0.0` aliasing)
+    d_deg_pos_slow: set[str] = set()
+    wm_deg_pos_slow: set[str] = set()
+    anneal_branch = "initial"
+    wm_res: dict[str, Any] = {}
+    wm_mixture_summary: dict[str, Any] = {}
+    drift_rts: dict[str, Any] = {}
+    drift_gt: dict[str, Any] = {}
+    prot_drifts: dict[str, dict[str, float]] = {}
+    it0_eval: dict[str, Any] | None = None
+    it0_sim_skipped = True
+    slow_lr_used = 0.1
+    wm_lr_used = 1e-4
+    wm_steps_used = 100
+    wm_guardrail_fallback = False
+
+    while queue:
+        st = queue.pop(0)
+        _restore_wm_bundle_state(cur_bundle, wm_init_state)
+        cur_branch = str(st["branch"])
+        if st["boost_degraded"]:
+            if cur_branch == "wm_holdout_only":
+                raw_boost = set(wm_deg_pos_slow) | set(high_util_init_buckets)
+                boost_fac = float(wm_degraded_boost_factor)
+            else:
+                raw_boost = set(d_deg_pos_slow)
+                boost_fac = float(degraded_boost_factor)
+            boost_set = raw_boost if raw_boost else None
+        else:
+            boost_set = None
+            boost_fac = float(degraded_boost_factor)
+
+        specs, mix_summary = _call_build_specs(boost_set, boost_fac)
+        wm_cfg = Step3WMCfg(
+            wm_steps=int(st["wm_steps"]),
+            wm_batch=256,
+            wm_lr=float(st["wm_lr"]),
+            wm_horizon=8,
+            fast_enc_lr_scale=0.0,
+            slow_enc_lr_scale=float(st["slow_enc_lr_scale"]),
+            real_est_lin_vel_scale=0.25,
+            real_est_height_scale=0.10,
+            lam_jvp=0.05,
+            min_age=16,
+            seed=142,
+            wm_swa_tail_frac=float(wm_swa_tail_frac),
+        )
+        wm_res = train_wm_fn(cur_bundle, specs, wm_cfg)
+        wm_mixture_summary = mix_summary
+
+        t_g0 = time.time()
+        drift_rts, drift_gt = drift_eval_fn(cur_bundle)
+        max_actor0_mse = max(float(drift_rts["actor0_old_mse"]), float(drift_gt["actor0_old_mse"]))
+        prot_drifts = prot_drift_eval_fn(cur_bundle) if prot_drift_eval_fn is not None else {}
+        prot_mse_by_bucket = {
+            str(bk): float(bv.get("actor0_old_mse", bv.get("actor0_prot_mse", 0.0)))
+            for bk, bv in prot_drifts.items()
+        }
+        max_actor0_prot_mse = max(prot_mse_by_bucket.values(), default=0.0)
+        it0_grad_wm = grad_wm_eval_fn(cur_bundle)
+
+        degraded_buckets: list[str] = []
+        wm_degraded_buckets: list[str] = []
+        degraded_reasons: list[str] = []
+        for gt, cur_m in it0_grad_wm.items():
+            base = graduated_wm_baselines.get(gt)
+            if not base:
+                continue
+            for metric in ("lin_vel", "pitch_deg_cum_rmse"):
+                bval = float(base.get(metric, 0.0))
+                cval = float(cur_m.get(metric, 0.0))
+                lim_val = bval * (1.0 + float(wm_degrade_limit_frac)) + float(wm_degrade_abs_floor)
+                if bval > 1e-8 and cval > lim_val:
+                    if gt not in degraded_buckets:
+                        degraded_buckets.append(gt)
+                    if gt not in wm_degraded_buckets:
+                        wm_degraded_buckets.append(gt)
+                    degraded_reasons.append(f"{gt}.{metric}({cval:.4f}>{lim_val:.4f})")
+
+        actor0_prot_fail = bool(max_actor0_prot_mse >= float(actor0_prot_mse_limit))
+        if actor0_prot_fail:
+            for bk, bmse in prot_mse_by_bucket.items():
+                if bmse >= float(actor0_prot_mse_limit):
+                    if bk not in degraded_buckets:
+                        degraded_buckets.append(bk)
+                    degraded_reasons.append(f"actor0_prot_mse:{bk}({bmse:.2e}>={actor0_prot_mse_limit:.1e})")
+
+        it0_grad_wm_degraded = len(wm_degraded_buckets) > 0
+        actor0_hard_fail = max_actor0_mse >= float(actor0_hard_mse_limit)
+        need_it0_sim = bool(
+            float(st["slow_enc_lr_scale"]) > 0.0
+            and max_actor0_mse >= float(actor0_sim_trigger_mse)
+            and (not actor0_hard_fail)
+            and (not actor0_prot_fail)
+        )
+
+        sim_ok = True
+        it0_old3_fall: float | None = None
+        it0_bwd_yaw: float | None = None
+        if need_it0_sim:
+            it0_sim_skipped = False
+            it0_eval = it0_sim_fn(cur_bundle)
+            it0_old3_fall = float(it0_eval["rs_old3_60s"]["fall_pct"])
+            it0_bwd_yaw = float(it0_eval["metrics"]["unl_steady30_bwd04"]["abs_yaw_deg_s"])
+            sim_ok = (it0_old3_fall <= 2.0) and (it0_bwd_yaw <= 0.80)
+        else:
+            it0_sim_skipped = True
+            it0_eval = None
+        it0_gate_s += time.time() - t_g0
+
+        actor_or_sim_fail = actor0_hard_fail or actor0_prot_fail or (not sim_ok)
+        attempt_passed = (not actor_or_sim_fail) and (not it0_grad_wm_degraded)
+        attempt_rec: dict[str, Any] = {
+            "attempt": int(st["attempt"]),
+            "branch": cur_branch,
+            "slow_enc_lr_scale": float(st["slow_enc_lr_scale"]),
+            "wm_lr": float(st["wm_lr"]),
+            "wm_steps": int(st["wm_steps"]),
+            "wm_swa_tail_frac": float(wm_res.get("swa_tail_frac", wm_swa_tail_frac)) if isinstance(wm_res, dict) else float(wm_swa_tail_frac),
+            "wm_swa_count": int(wm_res.get("swa_count", 0)) if isinstance(wm_res, dict) else 0,
+            "boost_factor": float(boost_fac) if boost_set else 1.0,
+            "boosted_degraded_batches": sorted(boost_set) if boost_set else [],
+            "actor0_old_mse_rts": float(drift_rts["actor0_old_mse"]),
+            "actor0_old_mse_gt": float(drift_gt["actor0_old_mse"]),
+            "actor0_prot_mse_max": round(float(max_actor0_prot_mse), 7),
+            "actor0_prot_mse_by_bucket": {bk: round(float(v), 7) for bk, v in prot_mse_by_bucket.items()},
+            "actor0_prot_fail": actor0_prot_fail,
+            "it0_sim_skipped": bool(not need_it0_sim),
+            "it0_skip_reason": (
+                "slow_lr_0_frozen_encoders"
+                if float(st["slow_enc_lr_scale"]) == 0.0
+                else (
+                    "actor0_prot_mse_exceeded_5e-5"
+                    if actor0_prot_fail
+                    else ("actor0_old_mse_lt_5e-5" if not need_it0_sim else None)
+                )
+            ),
+            "it0_grad_wm_h24": it0_grad_wm,
+            "it0_grad_wm_degraded": it0_grad_wm_degraded,
+            "degraded_buckets": degraded_buckets,
+            "degraded_reasons": degraded_reasons,
+            "attempt_passed": attempt_passed,
+        }
+        if need_it0_sim:
+            attempt_rec["it0_old3_fall_pct"] = it0_old3_fall
+            attempt_rec["it0_bwd_yaw_abs"] = it0_bwd_yaw
+        wm_attempts.append(attempt_rec)
+        slow_lr_used = float(st["slow_enc_lr_scale"])
+        wm_lr_used = float(st["wm_lr"])
+        wm_steps_used = int(st["wm_steps"])
+
+        if attempt_passed:
+            wm_guardrail_fallback = int(st["attempt"]) > 1
+            return {
+                "ok": True,
+                "bundle": cur_bundle,
+                "wm_attempts": wm_attempts,
+                "wm_guardrail_fallback": wm_guardrail_fallback,
+                "slow_lr_used": slow_lr_used,
+                "wm_lr_used": wm_lr_used,
+                "wm_steps_used": wm_steps_used,
+                "it0_sim_skipped": it0_sim_skipped,
+                "it0_gate_s": it0_gate_s,
+                "wm_res": wm_res,
+                "wm_mixture_summary": wm_mixture_summary,
+                "init_wm_h24_utilizations": {k: round(v, 5) for k, v in init_utilizations.items()},
+                "anneal_branch": "passed_attempt_1" if int(st["attempt"]) == 1 else anneal_branch,
+                "drift_rts": drift_rts,
+                "drift_gt": drift_gt,
+                "prot_drifts": prot_drifts,
+                "it0_eval": it0_eval,
+                "reason": None,
+            }
+
+        wm_guardrail_fallback = True
+        if float(st["slow_enc_lr_scale"]) > 0.0:
+            d_deg_pos_slow.update(degraded_buckets)
+            wm_deg_pos_slow.update(wm_degraded_buckets)
+
+        if int(st["attempt"]) == 1:
+            if not actor_or_sim_fail:
+                anneal_branch = "wm_holdout_only"
+                queue.extend(
+                    [
+                        {"attempt": 2, "slow_enc_lr_scale": 0.05, "wm_lr": 6e-5, "wm_steps": 100, "boost_degraded": True, "branch": "wm_holdout_only"},
+                        {"attempt": 3, "slow_enc_lr_scale": 0.03, "wm_lr": 4e-5, "wm_steps": 80, "boost_degraded": True, "branch": "wm_holdout_only"},
+                    ]
+                )
+            else:
+                anneal_branch = "actor_or_sim_freeze"
+                queue.extend(
+                    [
+                        {"attempt": 2, "slow_enc_lr_scale": 0.0, "wm_lr": 4e-5, "wm_steps": 80, "boost_degraded": True, "branch": "actor_or_sim_freeze"},
+                        {"attempt": 3, "slow_enc_lr_scale": 0.0, "wm_lr": 1.5e-5, "wm_steps": 50, "boost_degraded": True, "branch": "actor_or_sim_freeze"},
+                    ]
+                )
+        elif cur_branch == "wm_holdout_only" and actor_or_sim_fail:
+            # Escalate to frozen-encoder branch only if a retry unexpectedly triggers actor/sim failure
+            anneal_branch = "wm_holdout_escalated_to_freeze"
+            queue.clear()
+            nxt = int(st["attempt"]) + 1
+            queue.extend(
+                [
+                    {"attempt": nxt, "slow_enc_lr_scale": 0.0, "wm_lr": 4e-5, "wm_steps": 80, "boost_degraded": True, "branch": "actor_or_sim_freeze"},
+                    {"attempt": nxt + 1, "slow_enc_lr_scale": 0.0, "wm_lr": 1.5e-5, "wm_steps": 50, "boost_degraded": True, "branch": "actor_or_sim_freeze"},
+                ]
+            )
+
+    # All queued attempts failed -> restore init weights and fail fast BEFORE wasting PPO!
+    _restore_wm_bundle_state(cur_bundle, wm_init_state)
+    last_reasons = wm_attempts[-1].get("degraded_reasons", []) if wm_attempts else []
+    return {
+        "ok": False,
+        "bundle": None,
+        "wm_attempts": wm_attempts,
+        "wm_guardrail_fallback": True,
+        "slow_lr_used": slow_lr_used,
+        "wm_lr_used": wm_lr_used,
+        "wm_steps_used": wm_steps_used,
+        "it0_sim_skipped": it0_sim_skipped,
+        "it0_gate_s": it0_gate_s,
+        "wm_res": wm_res,
+        "wm_mixture_summary": wm_mixture_summary,
+        "init_wm_h24_utilizations": {k: round(v, 5) for k, v in init_utilizations.items()},
+        "anneal_branch": anneal_branch,
+        "drift_rts": drift_rts,
+        "drift_gt": drift_gt,
+        "prot_drifts": prot_drifts,
+        "it0_eval": it0_eval,
+        "reason": f"wm100_it0_guardrail_failed({anneal_branch}):{';'.join(last_reasons) or 'actor0_or_sim_gate'}",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -3670,28 +4487,38 @@ def evaluate_tier1_gate(
     round_idx_target: int = 1,
     is_warmstart_round: bool | None = None,
     head_old_anchor_mse: float | None = None,
+    head_prot_peak_it0: float | None = None,
     anchor_mse_limit: float = 5e-4,
     base_cold_anchor_limit: float = 2.5e-3,
+    base_step_anchor_margin: float = 6.0e-4,
+    base_cum_anchor_cap: float = 3.5e-3,
+    protected_step_anchor_limit: float = 1.6e-3,
     protected_peak_anchor_limit: float = 2.5e-3,
+    protected_peak_step_margin: float = 5.0e-4,
+    protected_peak_cum_cap: float = 3.5e-3,
+    protected_anti_drift_limit: float = 5.0e-4,
+    protected_hist_buckets: Sequence[str] | None = None,
+    protected_hist_it0_imag: dict[str, float] | None = None,
+    protected_hist_imag_min_ratio: float = 0.95,
     wm_degrade_limit_frac: float = 0.10,
     wm_degrade_abs_floor: float = 0.002,
     knee_asym_rad_limit: float = 0.025,
 ) -> dict[str, Any]:
-    """Pure deterministic Tier-1 gate evaluator (unit-testable without GPU).
+    """Pure deterministic Tier-1 gate evaluator (unit-testable without GPU; 100% Task-Free).
 
     Supports BOTH:
       - `bucketed` mode: graduated bucket anchor_mse budget (5e-4 per-round / bounded multi-round),
         graduated WM H24 <= 10% degradation, active knee equivariance <= 0.025 rad.
-      - `task_free` mode:
-          * `P_base` (which anchors to `M_0` in PPO loss) is verified strictly against the cumulative `M_0`
-            anchor cap `old_anchor_mse < max(2.5e-3, head_old_anchor_mse + 5e-4)` — never imposing a
-            conflicting `< 5e-4` `head_model` spherical clip on `P_base` (eliminating warm-start pullback
-            false rejections while keeping `head_step_anchor_mse` as telemetry).
+      - `task_free` mode (calibrated under full `2.0 * E_base + 2.0 * E_prot` stiffness):
+          * `P_base`: cumulative `M_0` anchor cap `min(3.5e-3, max(2.5e-3, head_old_anchor_mse + 6.0e-4))`.
           * Protected historical real pool `P_prot` (`w_i >= 1.0`, anchored to each batch's graduated peak
-            `a_ref`) strictly enforces BOTH single-step `< 5e-4` vs `head_model` AND steady-state `< 2.5e-3`
-            vs peak `a_ref`.
-          * ALL historical real batch Val WM H24 `<= 10%` degradation; active knee equivariance `<= 0.025 rad`
-            (whole-body 22-DoF equivariance residuals are recorded in reports only, with no added hard gate).
+            `a_ref`) enforces:
+              1. Equivariant single-step drift vs `head_model` < `1.6e-3` (`protected_step_anchor_limit`)
+              2. Equivariant steady-state drift vs fixed peak `a_ref` < `2.5e-3` (`protected_peak_anchor_limit`)
+              3. Anti-equivariant energy inflation vs `head_model` < `5.0e-4` (`protected_anti_drift_limit`)
+          * Protected historical validation pools (`mean_p_overlap < 0.5`) H=24 imagined return
+            `>= 0.95 * it0_imag_return` (when `protected_hist_it0_imag` and `hist_holdout_imag` are supplied).
+          * ALL historical real batch Val WM H24 `<= 1.10 * ref + 0.002`; active knee equivariance `<= 0.025 rad`.
     """
     failures: list[str] = []
     anc = candidate.get("static_anchor_mse", {})
@@ -3702,35 +4529,84 @@ def evaluate_tier1_gate(
     if task_free_mode:
         eff_round = max(1, int(round_idx_target))
         if head_old_anchor_mse is not None:
-            cum_base_cap = max(float(base_cold_anchor_limit), float(head_old_anchor_mse) + float(anchor_mse_limit))
+            cum_base_cap = min(
+                float(base_cum_anchor_cap),
+                max(float(base_cold_anchor_limit), float(head_old_anchor_mse) + float(base_step_anchor_margin)),
+            )
         else:
-            cum_base_cap = float(base_cold_anchor_limit) + float(anchor_mse_limit) * max(0, eff_round - 1)
+            cum_base_cap = min(
+                float(base_cum_anchor_cap),
+                float(base_cold_anchor_limit) + float(base_step_anchor_margin) * max(0, eff_round - 1),
+            )
         if "old_anchor_mse" in anc:
             old_mse = float(anc["old_anchor_mse"])
             if old_mse >= cum_base_cap:
                 failures.append(f"base_old_anchor_cum_mse({old_mse:.6f}>={cum_base_cap:.1e},r={eff_round})")
-        # Universal Tier-1 protected historical anchor gate (w_i >= 1.0, i.e., p_overlap_i <= 0.5)
-        # evaluated cleanly in orthogonal (equivariant, anti-equivariant) subspaces:
-        #   1. Equivariant single-step drift vs previous head_model < 5e-4
-        #   2. Equivariant steady-state drift vs fixed peak a_ref < 2.5e-3
-        #   3. Anti-equivariant energy inflation vs previous head_model < 5e-4 (allows noise -> 0!)
+        # Mechanism M4: Universal Tier-1 protected historical anchor gate (w_i >= 1.0, i.e. p_overlap_i <= 0.5)
+        # evaluated strictly in DEPLOYED RAW `mu(x)` FULL SPACE (`step_raw = step_eq + step_anti`),
+        # simultaneously constraining both equivariant and antisymmetric drift with zero loophole!
         prot_anc = candidate.get("protected_hist_anchor_mse")
         if isinstance(prot_anc, dict) and int(prot_anc.get("n_protected_starts", 0)) > 0:
             step_p = prot_anc.get("weighted_step_mse_vs_head")
-            if step_p is not None and float(step_p) >= float(anchor_mse_limit):
+            if step_p is not None and float(step_p) >= float(protected_step_anchor_limit):
                 failures.append(
-                    f"protected_hist_step_anchor_mse({float(step_p):.6f}>={anchor_mse_limit:.1e})"
+                    f"protected_hist_step_anchor_mse({float(step_p):.6f}>={protected_step_anchor_limit:.1e})"
                 )
+            if head_prot_peak_it0 is not None:
+                eff_peak_limit = min(
+                    float(protected_peak_cum_cap),
+                    max(float(protected_peak_anchor_limit), float(head_prot_peak_it0) + float(protected_peak_step_margin)),
+                )
+            else:
+                eff_peak_limit = float(protected_peak_anchor_limit)
             cum_p = prot_anc.get("weighted_cum_mse_vs_peak_aref")
-            if cum_p is not None and float(cum_p) >= float(protected_peak_anchor_limit):
+            if cum_p is not None and float(cum_p) >= eff_peak_limit:
                 failures.append(
-                    f"protected_hist_peak_anchor_mse({float(cum_p):.6f}>={protected_peak_anchor_limit:.1e})"
+                    f"protected_hist_peak_anchor_mse({float(cum_p):.6f}>={eff_peak_limit:.6f})"
                 )
-            anti_inf = prot_anc.get("weighted_anti_inflate_mse")
-            if anti_inf is not None and float(anti_inf) >= float(anchor_mse_limit):
-                failures.append(
-                    f"protected_hist_anti_inflate_mse({float(anti_inf):.6f}>={anchor_mse_limit:.1e})"
+        # Per-bucket independent raw full-space protected-step gate (< 1.6e-3 per protected bucket)
+        per_b_step = candidate.get("per_bucket_raw_step_mse")
+        if not isinstance(per_b_step, dict):
+            per_b_step = candidate.get("per_bucket_prot_step_mse")
+        if not isinstance(per_b_step, dict) and isinstance(prot_anc, dict):
+            raw_pb = prot_anc.get("per_bucket_raw_step_mse") or prot_anc.get("per_bucket_prot_step_mse")
+            if isinstance(raw_pb, dict):
+                per_b_step = raw_pb
+            elif isinstance(prot_anc.get("per_bucket"), dict):
+                per_b_step = {
+                    str(bk): float(bv.get("step_raw_mse", bv.get("step_mse", 0.0)))
+                    for bk, bv in prot_anc["per_bucket"].items()
+                    if isinstance(bv, dict) and ("step_raw_mse" in bv or "step_mse" in bv)
+                }
+        if isinstance(per_b_step, dict) and per_b_step:
+            check_buckets = (
+                [str(b) for b in protected_hist_buckets if str(b) in per_b_step]
+                if protected_hist_buckets is not None
+                else sorted(per_b_step.keys())
+            )
+            for bname in check_buckets:
+                b_step = float(per_b_step[bname])
+                if b_step >= float(protected_step_anchor_limit):
+                    failures.append(
+                        f"per_bucket_raw_step_mse:{bname}({b_step:.6f}>={protected_step_anchor_limit:.1e})"
+                    )
+        if protected_hist_it0_imag:
+            h_imag = candidate.get("hist_holdout_imag") or {}
+            for gt, it0_ret in protected_hist_it0_imag.items():
+                cur_im = h_imag.get(gt)
+                if not isinstance(cur_im, dict) or "img_return_total" not in cur_im:
+                    continue
+                cur_ret = float(cur_im["img_return_total"])
+                it0_f = float(it0_ret)
+                min_ret = (
+                    it0_f * float(protected_hist_imag_min_ratio)
+                    if it0_f >= 0.0
+                    else it0_f * (2.0 - float(protected_hist_imag_min_ratio))
                 )
+                if cur_ret < min_ret:
+                    failures.append(
+                        f"protected_hist_imag_return:{gt}({cur_ret:.4f}<{min_ret:.4f},it0={it0_f:.4f})"
+                    )
         for gt in graduated_tasks:
             base = graduated_wm_baselines.get(gt)
             cur = wm_eval.get(gt)
@@ -3863,6 +4739,9 @@ def select_winning_candidate(
     round_idx_target: int = 1,
     is_warmstart_round: bool | None = None,
     head_old_anchor_mse: float | None = None,
+    head_prot_peak_it0: float | None = None,
+    protected_hist_buckets: Sequence[str] | None = None,
+    protected_hist_it0_imag: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Execute 3-tier deterministic selection across candidate records (unit-testable offline)."""
     audited: list[dict[str, Any]] = []
@@ -3882,6 +4761,9 @@ def select_winning_candidate(
             round_idx_target=round_idx_target,
             is_warmstart_round=is_warmstart_round,
             head_old_anchor_mse=head_old_anchor_mse,
+            head_prot_peak_it0=head_prot_peak_it0,
+            protected_hist_buckets=protected_hist_buckets,
+            protected_hist_it0_imag=protected_hist_it0_imag,
         )
         rec["tier1"] = t1
         if t1["pass"]:
@@ -3904,6 +4786,42 @@ def select_winning_candidate(
         if tag in tf_scores:
             rec["task_free_score"] = tf_scores[tag]
 
+    # Mechanism M4: Stability-margin final score across Tier-1 survivors with Tier-2 closed-loop telemetry:
+    #   final_score = z_act_imag - 0.35 * (lat_asym / 3.0)^2 - 0.35 * (bwd_yaw / 0.80)^2 - 0.20 * (prot_step_mse / 1.6e-3)
+    act_t1_vals = [
+        float((c.get("active_holdout_imag") or {}).get("img_return_total", 0.0))
+        for c in t1_survivors
+        if isinstance(c.get("active_holdout_imag"), dict) and "img_return_total" in c["active_holdout_imag"]
+    ]
+    act_t1_mean = float(np.mean(act_t1_vals)) if act_t1_vals else 0.0
+    act_t1_std = float(np.std(act_t1_vals, ddof=0)) if len(act_t1_vals) >= 2 else 0.0
+
+    def _has_tier2_stability_telemetry(item: dict[str, Any]) -> bool:
+        t2r = item.get("tier2_raw")
+        return isinstance(t2r, dict) and (isinstance(t2r.get("rs_symmetry"), dict) or isinstance(t2r.get("metrics"), dict))
+
+    for rec in audited:
+        if rec.get("tier1", {}).get("pass") and _has_tier2_stability_telemetry(rec):
+            act_i = float((rec.get("active_holdout_imag") or {}).get("img_return_total", 0.0))
+            z_act = ((act_i - act_t1_mean) / max(act_t1_std, 0.01)) if (len(act_t1_vals) >= 2 and act_t1_std >= 1e-8) else 0.0
+            t2r = rec["tier2_raw"]
+            lat_asym = float((t2r.get("rs_symmetry") or {}).get("lat_asym_pct_mean", 0.0))
+            bwd_yaw = float(((t2r.get("metrics") or {}).get("unl_steady30_bwd04") or {}).get("abs_yaw_deg_s", 0.0))
+            prot_step = float((rec.get("protected_hist_anchor_mse") or {}).get("weighted_step_mse_vs_head", 0.0))
+            final_score = (
+                z_act
+                - 0.35 * (lat_asym / 3.0) ** 2
+                - 0.35 * (bwd_yaw / 0.80) ** 2
+                - 0.20 * (prot_step / 1.6e-3)
+            )
+            rec["stability_margin_score"] = {
+                "final_score": round(final_score, 6),
+                "z_act_imag": round(z_act, 6),
+                "lat_asym_pct": round(lat_asym, 4),
+                "bwd_yaw_deg_s": round(bwd_yaw, 4),
+                "prot_step_mse": round(prot_step, 7),
+            }
+
     if not passing:
         return {
             "ok": False,
@@ -3913,8 +4831,18 @@ def select_winning_candidate(
             "reason": "zero_candidates_passed_tier1_and_tier2",
         }
 
+    use_margin_rank = bool(task_free_mode and all("stability_margin_score" in p for p in passing))
+
     def _rank_key(item: dict[str, Any]) -> tuple[float, float, float, str]:
         old_anc = float(item.get("static_anchor_mse", {}).get("old_anchor_mse", 0.0))
+        if use_margin_rank:
+            sms = item["stability_margin_score"]
+            return (
+                float(sms["final_score"]),
+                float((item.get("active_holdout_imag") or {}).get("img_return_total", 0.0)),
+                -old_anc,
+                str(item.get("tag", "")),
+            )
         if task_free_mode and "task_free_score" in item:
             tfs = item["task_free_score"]
             return (float(tfs["composite_z"]), float(tfs["raw_composite"]), -old_anc, str(item.get("tag", "")))
@@ -4404,12 +5332,10 @@ def _build_protected_hist_eval_cache(
     w_thresh: float = 1.0,
     max_per_bucket: int = 1024,
 ) -> list[dict[str, Any]]:
-    """Precompute paired `(orig, mir)` GPU cache of protected historical starts (`w_i >= 1.0`) decomposed
-    orthogonally into equivariant (`a_eq`) and anti-equivariant (`a_anti`) subspaces:
-      - `a_eq   = 0.5 * (a_orig + mirror_q1_dof(a_mir))`
-      - `a_anti = 0.5 * (a_orig - mirror_q1_dof(a_mir))`
-    Guarantees `it=0` step / peak / anti-inflation residuals are exact `0.0` (eliminating projection-subspace
-    mismatch against equivariant `static_a_ref` while staying backward-compatible with unprojected legacy pools).
+    """Precompute paired `(orig, mir)` GPU cache of protected historical starts (`w_i >= 1.0`)
+    evaluating DEPLOYED RAW `mu(x)` full-space residuals against `mu_head_it0(x)` and raw `_static_aref`
+    (Mechanism M4: simultaneously constrains both equivariant and antisymmetric drift with exact `it=0`
+    step MSE = 0.0 and zero projection-subspace loophole).
     """
     disable_tf32()
     head_actor = head_bundle.actor.eval()
@@ -4457,38 +5383,35 @@ def _build_protected_hist_eval_cache(
             w_p = w_p[::step][:max_pairs]
         n_pairs = int(bb_p.numel())
         pop_scale = float(n_orig_tot) / float(max(n_pairs, 1))
-
-        ep_start = pool.starts[bb_p, tt_p]
         offs = torch.arange(-(H_a - 1), 1, device=dev, dtype=torch.long).unsqueeze(0)
-        t_win = (tt_p.unsqueeze(1) + offs).clamp(min=ep_start.unsqueeze(1))
-        b_win = bb_p.unsqueeze(1).expand(-1, H_a)
-        sw_o = pool.actor72[b_win, t_win].float()
-        cmd_o = pool.command[bb_p, tt_p].float()
-        zs_o = pool._pre_z_slow[bb_p, tt_p].float()  # type: ignore[attr-defined]
-        zf_o = pool._pre_z_fast[bb_p, tt_p].float()  # type: ignore[attr-defined]
-        ctx_o = torch.cat([zs_o, zf_o], dim=-1)
 
-        sw_m = mirror_q1_actor_obs(sw_o)
-        cmd_m = mirror_q1_command(cmd_o)
-        if hasattr(pool, "_pre_z_slow_mir") and hasattr(pool, "_pre_z_fast_mir"):
-            zs_m = pool._pre_z_slow_mir[bb_p, tt_p].float()  # type: ignore[attr-defined]
-            zf_m = pool._pre_z_fast_mir[bb_p, tt_p].float()  # type: ignore[attr-defined]
-        elif is_mir2x:
-            bb_m = torch.where(bb_p < n_orig_tr, bb_p + n_orig_tr, bb_p - n_orig_tr)
-            zs_m = pool._pre_z_slow[bb_m, tt_p].float()  # type: ignore[attr-defined]
-            zf_m = pool._pre_z_fast[bb_m, tt_p].float()  # type: ignore[attr-defined]
-        else:
-            zs_m, zf_m = zs_o, zf_o
-        ctx_m = torch.cat([zs_m, zf_m], dim=-1)
+        def _gather_side(b_idx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            ep_s = pool.starts[b_idx, tt_p]
+            t_w = (tt_p.unsqueeze(1) + offs).clamp(min=ep_s.unsqueeze(1))
+            b_w = b_idx.unsqueeze(1).expand(-1, H_a)
+            sw = pool.actor72[b_w, t_w].float()
+            cmd = pool.command[b_idx, tt_p].float()
+            ctx = torch.cat([pool._pre_z_slow[b_idx, tt_p].float(), pool._pre_z_fast[b_idx, tt_p].float()], dim=-1)  # type: ignore[attr-defined]
+            return sw, cmd, ctx
 
-        # Equivariant component of static_a_ref (identical if already equivariant_projected, projects legacy pools cleanly)
-        a_peak_o = pool._static_aref[bb_p, tt_p].float().to(dev)  # type: ignore[attr-defined]
+        sw_o, cmd_o, ctx_o = _gather_side(bb_p)
         if is_mir2x:
             bb_m = torch.where(bb_p < n_orig_tr, bb_p + n_orig_tr, bb_p - n_orig_tr)
+            sw_m, cmd_m, ctx_m = _gather_side(bb_m)
+            a_peak_o = pool._static_aref[bb_p, tt_p].float().to(dev)  # type: ignore[attr-defined]
             a_peak_m = pool._static_aref[bb_m, tt_p].float().to(dev)  # type: ignore[attr-defined]
-            a_peak_eq = 0.5 * (a_peak_o + mirror_q1_dof(a_peak_m))
         else:
-            a_peak_eq = a_peak_o
+            sw_m = mirror_q1_actor_obs(sw_o)
+            cmd_m = mirror_q1_command(cmd_o)
+            if hasattr(pool, "_pre_z_slow_mir") and hasattr(pool, "_pre_z_fast_mir"):
+                ctx_m = torch.cat(
+                    [pool._pre_z_slow_mir[bb_p, tt_p].float(), pool._pre_z_fast_mir[bb_p, tt_p].float()],  # type: ignore[attr-defined]
+                    dim=-1,
+                )
+            else:
+                ctx_m = ctx_o
+            a_peak_o = pool._static_aref[bb_p, tt_p].float().to(dev)  # type: ignore[attr-defined]
+            a_peak_m = mirror_q1_dof(a_peak_o)
 
         a_head_both = head_actor(
             {
@@ -4498,10 +5421,7 @@ def _build_protected_hist_eval_cache(
             }
         ).float().clamp(-bound, bound)
         a_head_o = a_head_both[:n_pairs]
-        a_head_m_ref = mirror_q1_dof(a_head_both[n_pairs:])
-        a_head_eq = 0.5 * (a_head_o + a_head_m_ref)
-        a_head_anti = 0.5 * (a_head_o - a_head_m_ref)
-        head_anti_mse = a_head_anti.pow(2).mean(dim=-1)
+        a_head_m = a_head_both[n_pairs:]
 
         cache.append(
             {
@@ -4513,9 +5433,10 @@ def _build_protected_hist_eval_cache(
                 "cmd_m": cmd_m,
                 "ctx_m": ctx_m,
                 "w": w_p.to(dev),
-                "a_peak_eq": a_peak_eq,
-                "a_head_eq": a_head_eq,
-                "head_anti_mse": head_anti_mse,
+                "a_peak_o": a_peak_o,
+                "a_peak_m": a_peak_m,
+                "a_head_o": a_head_o,
+                "a_head_m": a_head_m,
                 "n_pairs": n_pairs,
                 "n_orig": n_orig_tot,
                 "pop_scale": pop_scale,
@@ -4529,26 +5450,29 @@ def _eval_protected_hist_from_cache(
     cand_bundle,
     prot_cache: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Evaluate orthogonal (equivariant step/peak + anti-equivariant anti-inflation) MSE over protected history."""
+    """Evaluate deployed RAW `mu(x)` full-space MSE vs `mu_head_it0` & raw `_static_aref`
+    (with exact orthogonal `step_raw == step_eq + step_anti` decomposition telemetry).
+    """
     if not prot_cache:
         return {
             "n_protected_starts": 0,
-            "equivariant_subspace_aligned": True,
+            "raw_fullspace_aligned": True,
             "weighted_step_mse_vs_head": 0.0,
+            "weighted_step_eq_mse": 0.0,
+            "weighted_step_anti_mse": 0.0,
             "weighted_cum_mse_vs_peak_aref": 0.0,
-            "weighted_anti_inflate_mse": 0.0,
-            "weighted_cur_anti_mse": 0.0,
-            "weighted_head_anti_mse": 0.0,
+            "per_bucket_raw_step_mse": {},
+            "per_bucket_prot_step_mse": {},
             "per_bucket": {},
         }
     disable_tf32()
     actor = cand_bundle.actor.eval()
     bound = float(actor.action_bound)
     tot_w = 0.0
-    tot_step_num = 0.0
-    tot_cum_num = 0.0
-    tot_cur_anti_num = 0.0
-    tot_head_anti_num = 0.0
+    tot_step_raw = 0.0
+    tot_step_eq = 0.0
+    tot_step_anti = 0.0
+    tot_peak_raw = 0.0
     tot_n = 0
     per_b: dict[str, Any] = {}
     for item in prot_cache:
@@ -4560,52 +5484,63 @@ def _eval_protected_hist_from_cache(
                 "context": torch.cat([item["ctx_o"], item["ctx_m"]], dim=0),
             }
         ).float().clamp(-bound, bound)
-        a_cur_o = a_both[:n_p]
-        a_cur_m_ref = mirror_q1_dof(a_both[n_p:])
-        a_cur_eq = 0.5 * (a_cur_o + a_cur_m_ref)
-        a_cur_anti = 0.5 * (a_cur_o - a_cur_m_ref)
-
+        co = a_both[:n_p]
+        cm = a_both[n_p:]
+        ho = item["a_head_o"]
+        hm = item["a_head_m"]
+        po = item["a_peak_o"]
+        pm = item["a_peak_m"]
         w = item["w"]
-        mse_step_eq = (a_cur_eq - item["a_head_eq"]).pow(2).mean(dim=-1)
-        mse_peak_eq = (a_cur_eq - item["a_peak_eq"]).pow(2).mean(dim=-1)
-        mse_cur_anti = a_cur_anti.pow(2).mean(dim=-1)
-        mse_head_anti = item["head_anti_mse"]
+
+        step_raw = 0.5 * ((co - ho).pow(2).mean(dim=-1) + (cm - hm).pow(2).mean(dim=-1))
+        peak_raw = 0.5 * ((co - po).pow(2).mean(dim=-1) + (cm - pm).pow(2).mean(dim=-1))
+
+        # Exact orthogonal decomposition: step_raw == step_eq + step_anti
+        c_eq = 0.5 * (co + mirror_q1_dof(cm))
+        c_anti = 0.5 * (co - mirror_q1_dof(cm))
+        h_eq = 0.5 * (ho + mirror_q1_dof(hm))
+        h_anti = 0.5 * (ho - mirror_q1_dof(hm))
+        step_eq = (c_eq - h_eq).pow(2).mean(dim=-1)
+        step_anti = (c_anti - h_anti).pow(2).mean(dim=-1)
 
         ws = float(w.sum().item())
-        s_num = float((mse_step_eq * w).sum().item())
-        c_num = float((mse_peak_eq * w).sum().item())
-        ca_num = float((mse_cur_anti * w).sum().item())
-        ha_num = float((mse_head_anti * w).sum().item())
+        sr_num = float((step_raw * w).sum().item())
+        se_num = float((step_eq * w).sum().item())
+        sa_num = float((step_anti * w).sum().item())
+        pr_num = float((peak_raw * w).sum().item())
         ps = float(item.get("pop_scale", 1.0))
 
         tot_w += ws * ps
-        tot_step_num += s_num * ps
-        tot_cum_num += c_num * ps
-        tot_cur_anti_num += ca_num * ps
-        tot_head_anti_num += ha_num * ps
+        tot_step_raw += sr_num * ps
+        tot_step_eq += se_num * ps
+        tot_step_anti += sa_num * ps
+        tot_peak_raw += pr_num * ps
         tot_n += int(item.get("n_orig", 2 * n_p))
 
-        cur_a_b = ca_num / max(ws, 1e-8)
-        head_a_b = ha_num / max(ws, 1e-8)
+        sr_b = sr_num / max(ws, 1e-8)
+        se_b = se_num / max(ws, 1e-8)
+        sa_b = sa_num / max(ws, 1e-8)
+        pr_b = pr_num / max(ws, 1e-8)
         per_b[item["name"]] = {
             "n_pairs": n_p,
             "n_orig": int(item.get("n_orig", 2 * n_p)),
-            "step_mse": round(s_num / max(ws, 1e-8), 7),
-            "cum_mse": round(c_num / max(ws, 1e-8), 7),
-            "cur_anti_mse": round(cur_a_b, 7),
-            "head_anti_mse": round(head_a_b, 7),
-            "anti_inflate_mse": round(max(0.0, cur_a_b - head_a_b), 7),
+            "step_raw_mse": round(sr_b, 7),
+            "step_mse": round(sr_b, 7),
+            "step_eq_mse": round(se_b, 7),
+            "step_anti_mse": round(sa_b, 7),
+            "peak_raw_mse": round(pr_b, 7),
+            "cum_mse": round(pr_b, 7),
         }
-    w_cur_anti = tot_cur_anti_num / max(tot_w, 1e-8)
-    w_head_anti = tot_head_anti_num / max(tot_w, 1e-8)
+    per_b_map = {bn: bv["step_raw_mse"] for bn, bv in per_b.items()}
     return {
         "n_protected_starts": tot_n,
-        "equivariant_subspace_aligned": True,
-        "weighted_step_mse_vs_head": round(tot_step_num / max(tot_w, 1e-8), 7),
-        "weighted_cum_mse_vs_peak_aref": round(tot_cum_num / max(tot_w, 1e-8), 7),
-        "weighted_anti_inflate_mse": round(max(0.0, w_cur_anti - w_head_anti), 7),
-        "weighted_cur_anti_mse": round(w_cur_anti, 7),
-        "weighted_head_anti_mse": round(w_head_anti, 7),
+        "raw_fullspace_aligned": True,
+        "weighted_step_mse_vs_head": round(tot_step_raw / max(tot_w, 1e-8), 7),
+        "weighted_step_eq_mse": round(tot_step_eq / max(tot_w, 1e-8), 7),
+        "weighted_step_anti_mse": round(tot_step_anti / max(tot_w, 1e-8), 7),
+        "weighted_cum_mse_vs_peak_aref": round(tot_peak_raw / max(tot_w, 1e-8), 7),
+        "per_bucket_raw_step_mse": per_b_map,
+        "per_bucket_prot_step_mse": dict(per_b_map),
         "per_bucket": per_b,
     }
 
@@ -4688,46 +5623,48 @@ def train_and_select_task(
     head_payload = torch.load(head_ckpt, map_location="cpu", weights_only=False)
 
     # --- Phase 0: Fast Pool Loading Using `mmap=True` & Persistent Shared Disk Cache ---
+    # Load `old6_gt` and `old6_rts` directly as `mir2x` pools with RAW `M_0` `static_a_ref` sidecars
+    # so EVERY PPO start & anchor pool obeys the unified deployed raw `mu(x)` + `(i, i + N_raw)` pair contract.
     t_load0 = time.time()
     sim_anc = registry["sim_anchors"]
     old6_gt_pt = Path(sim_anc["old6_gt"]["pt_path"])
     old6_rts_pt = Path(sim_anc["old6_rts"]["pt_path"])
 
-    old6_gt_aref = Path(sim_anc["old6_gt"]["aref_path"]) if sim_anc["old6_gt"].get("aref_path") else None
-    old6_rts_aref = Path(sim_anc["old6_rts"]["aref_path"]) if sim_anc["old6_rts"].get("aref_path") else None
+    gt_mir2x_pt = (
+        Path(sim_anc["old6_gt"]["mir2x_pt_path"])
+        if sim_anc["old6_gt"].get("mir2x_pt_path") and Path(sim_anc["old6_gt"]["mir2x_pt_path"]).is_file()
+        else get_or_build_shared_old6_mir2x(old6_gt_pt, cache_dir=shared_cache_dir)
+    )
+    rts_mir2x_pt = (
+        Path(sim_anc["old6_rts"]["mir2x_pt_path"])
+        if sim_anc["old6_rts"].get("mir2x_pt_path") and Path(sim_anc["old6_rts"]["mir2x_pt_path"]).is_file()
+        else get_or_build_shared_old6_mir2x(old6_rts_pt, cache_dir=shared_cache_dir)
+    )
+    m0_policy_id = str(registry.get("m0_policy_id", DEFAULT_M0_POLICY_ID))
+    gt_raw_aref_pt, _ = get_or_build_shared_old6_aref(
+        gt_mir2x_pt, m0_ckpt, m0_policy_id, cache_dir=shared_cache_dir, device=device, equivariant_project=False
+    )
+    rts_raw_aref_pt, _ = get_or_build_shared_old6_aref(
+        rts_mir2x_pt, m0_ckpt, m0_policy_id, cache_dir=shared_cache_dir, device=device, equivariant_project=False
+    )
     old6_gt_pool = load_pool_with_optional_static_aref(
-        old6_gt_pt,
+        gt_mir2x_pt,
         provenance=PROVENANCE_SIM_GT,
-        aref_sidecar_path=old6_gt_aref,
+        aref_sidecar_path=gt_raw_aref_pt,
         bucket_weight=weights["w_old6_gt"],
         device=device,
         require_aref=True,
     )
+    old6_gt_pool._is_mirrored_2x = True  # type: ignore[attr-defined]
     old6_rts_pool = load_pool_with_optional_static_aref(
-        old6_rts_pt,
+        rts_mir2x_pt,
         provenance=PROVENANCE_REAL_EST,
-        aref_sidecar_path=old6_rts_aref,
+        aref_sidecar_path=rts_raw_aref_pt,
         bucket_weight=weights["w_old6_rts"],
         device=device,
         require_aref=True,
     )
-    # Transparently upgrade legacy unprojected old6_gt/old6_rts sidecars to true-forward equivariant M0 a_ref
-    # persisted once in `.shared_base_cache/static_aref_eqv1_*.pt` (zero mutation to registry JSON).
-    m0_policy_id = str(registry.get("m0_policy_id", DEFAULT_M0_POLICY_ID))
-    for _src_pt, _pool in ((old6_gt_pt, old6_gt_pool), (old6_rts_pt, old6_rts_pool)):
-        if not bool(getattr(_pool, "_static_aref_equivariant", False)):
-            _eq_pt, _ = get_or_build_shared_old6_aref(
-                _src_pt,
-                m0_ckpt,
-                m0_policy_id,
-                cache_dir=shared_cache_dir,
-                device=device,
-            )
-            _eq_payload = torch.load(_eq_pt, map_location="cpu", weights_only=False)
-            _pool._static_aref = _eq_payload["a_ref"].to(device=device, dtype=torch.float32)  # type: ignore[attr-defined]
-            _pool._static_aref_valid = _eq_payload["aref_valid"].to(device=device, dtype=torch.bool)  # type: ignore[attr-defined]
-            _pool._static_aref_equivariant = bool(_eq_payload.get("equivariant_projected", True))  # type: ignore[attr-defined]
-            del _eq_payload
+    old6_rts_pool._is_mirrored_2x = True  # type: ignore[attr-defined]
     old6_gt_val_pool = load_pool_with_optional_static_aref(
         Path(sim_anc["old6_gt"]["val_pt_path"]), provenance=PROVENANCE_SIM_GT, device=device
     )
@@ -4743,21 +5680,8 @@ def train_and_select_task(
         if active_b.get("val_pt") and Path(active_b["val_pt"]).is_file()
         else active_train_pool
     )
-
-    gt_mir2x_pt = (
-        Path(sim_anc["old6_gt"]["mir2x_pt_path"])
-        if sim_anc["old6_gt"].get("mir2x_pt_path") and Path(sim_anc["old6_gt"]["mir2x_pt_path"]).is_file()
-        else get_or_build_shared_old6_mir2x(old6_gt_pt, cache_dir=shared_cache_dir)
-    )
-    rts_mir2x_pt = (
-        Path(sim_anc["old6_rts"]["mir2x_pt_path"])
-        if sim_anc["old6_rts"].get("mir2x_pt_path") and Path(sim_anc["old6_rts"]["mir2x_pt_path"]).is_file()
-        else get_or_build_shared_old6_mir2x(old6_rts_pt, cache_dir=shared_cache_dir)
-    )
-    old6_gt_wm_pool = load_pool_with_optional_static_aref(gt_mir2x_pt, provenance=PROVENANCE_SIM_GT, device=device)
-    old6_gt_wm_pool._is_mirrored_2x = True  # type: ignore[attr-defined]
-    old6_rts_wm_pool = load_pool_with_optional_static_aref(rts_mir2x_pt, provenance=PROVENANCE_REAL_EST, device=device)
-    old6_rts_wm_pool._is_mirrored_2x = True  # type: ignore[attr-defined]
+    old6_gt_wm_pool = old6_gt_pool
+    old6_rts_wm_pool = old6_rts_pool
 
     nominal_pools: list[tuple[str, ExperiencePool, float]] = []
     nominal_val_pools: dict[str, ExperiencePool] = {}
@@ -4816,13 +5740,14 @@ def train_and_select_task(
     # Fit/load fixed base-pool whitening stats ONCE on (Old-6 + optional nominal_anchor) — ZERO future data peeking!
     base_whitening: BaseWhiteningStats | None = None
     wm_mixture_summary: dict[str, Any] = {}
+    hist_wm_entries: list[tuple[str, ExperiencePool, float]] = []
     if is_task_free:
         nom_first = nominal_pools[0][1] if nominal_pools else None
         base_whitening = fit_and_persist_base_whitening_stats(
             registry, registry_path, m0_ref, old6_gt_pool, old6_rts_pool, nom_first, device=device
         )
-        # Pre-compute self-calibrated (P_base, P_prot, P_act) + inverse-density batch volumes BEFORE WM100
-        # so WM100 uses the EXACT same 3-slot adaptive mixture instead of 0.15/K_hist uniform decay!
+        # Pre-compute inverse-density batch volumes BEFORE WM100 so WM100 uses dedicated balanced replay
+        # (50% uniform floor + 50% inverse-density volume inside P_hist_wm, immune to p_overlap starvation!).
         for ep in [active_train_pool] + [ep for _, ep, _ in hist_real_pools]:
             preextract_pool_latents(
                 ep,
@@ -4859,49 +5784,24 @@ def train_and_select_task(
             c_hist=torch.cat(c_hp, dim=0) if c_hp else None,
             new_pair_partner=partner_new_pre,
             hist_pair_partner=torch.cat(partner_hp, dim=0) if partner_hp else None,
-            k=16,
+            k=1,
         )
-        p_base_w = float(cov_pre["P_base"])
-        p_prot_w = float(cov_pre["P_prot"])
-        p_act_w = float(cov_pre["P_act"])
-        if nominal_pools:
-            w_gt_wm = 0.45 * p_base_w
-            w_rts_wm = 0.45 * p_base_w
-            w_nom_wm = (0.10 * p_base_w) / len(nominal_pools)
-        else:
-            w_gt_wm = 0.50 * p_base_w
-            w_rts_wm = 0.50 * p_base_w
-            w_nom_wm = 0.0
-        wm_pool_specs = [
-            (old6_gt_wm_pool, w_gt_wm),
-            (old6_rts_wm_pool, w_rts_wm),
-        ]
-        for _, ep, _ in nominal_pools:
-            wm_pool_specs.append((ep, w_nom_wm))
-        v_act_pre = max(float(cov_pre["V_act"]), 1e-6)
-        v_prot_pre = max(float(cov_pre["V_prot"]), 1e-6)
-        v_new_pre_sum = float(cov_pre["v_new"].sum().item())
-        w_act_new_wm = p_act_w * (v_new_pre_sum / v_act_pre)
-        wm_pool_specs.append((active_train_pool, w_act_new_wm))
-        wm_hist_weights: dict[str, float] = {}
+        prot_hist_pre_pools: list[tuple[str, ExperiencePool]] = []
         for bname, ep, lo, hi in hist_slices_pre:
-            p_ov_j = cov_pre["p_overlap_hist"][lo:hi]
-            v_j = cov_pre["v_hist"][lo:hi]
-            ov_s = float((p_ov_j * v_j).sum().item())
-            pr_s = float(((1.0 - p_ov_j) * v_j).sum().item())
-            w_h_wm = (p_act_w * (ov_s / v_act_pre) if ov_s > 1e-6 else 0.0) + (
-                p_prot_w * (pr_s / v_prot_pre) if (p_prot_w > 1e-6 and pr_s > 1e-6) else 0.0
-            )
-            if w_h_wm > 1e-6:
-                wm_pool_specs.append((ep, w_h_wm))
-                wm_hist_weights[bname] = round(w_h_wm, 5)
-        wm_mixture_summary = {
-            "P_base": round(p_base_w, 4),
-            "P_prot": round(p_prot_w, 4),
-            "P_act": round(p_act_w, 4),
-            "w_active_new": round(w_act_new_wm, 5),
-            "w_hist_batches": wm_hist_weights,
-        }
+            v_k = float(cov_pre["v_hist"][lo:hi].sum().item())
+            hist_wm_entries.append((bname, ep, v_k))
+            mean_ov_pre = float(cov_pre["p_overlap_hist"][lo:hi].mean().item())
+            if mean_ov_pre < 0.5:
+                prot_hist_pre_pools.append((bname, graduated_val_pools.get(bname, ep)))
+        wm_pool_specs, wm_mixture_summary = build_wm100_balanced_pool_specs(
+            old6_gt_wm_pool,
+            old6_rts_wm_pool,
+            nominal_pools,
+            active_train_pool,
+            hist_wm_entries,
+        )
+    else:
+        prot_hist_pre_pools = []
 
     graduated_round_ages: dict[str, int] = {}
     for gt in graduated_tasks:
@@ -4929,136 +5829,135 @@ def train_and_select_task(
             }
     phase_timings["pool_load_s"] = round(time.time() - t_load0, 2)
 
-    # --- Phase 1: CUDAGraph WM100 (~3.5s) + Conditional GPU it0 Skip (<0.2s) ---
+    # --- Phase 1: CUDAGraph WM100 (~3.5s) + 3-Stage Self-Healing Annealing & Fast-Fail ---
     t_wm0 = time.time()
     wm_it0_ckpt = ckpt_dir / f"r{next_round}_{task_name}_wm_it0.pt"
-    wm_guardrail_fallback = False
-    slow_lr_used = 0.1
-    wm_attempts: list[dict[str, Any]] = []
-    wm_res: dict[str, Any] = {}
-    drift_rts: dict[str, Any] = {}
-    drift_gt: dict[str, Any] = {}
-    it0_eval: dict[str, Any] | None = None
-    it0_sim_skipped = False
-    it0_gate_s = 0.0
-    wm_bundle_in_mem = None
+    wm_work_bundle = load_checkpoint_bundle(head_ckpt, device=device)
 
-    for attempt_slow_lr in (0.1, 0.0):
-        cur_bundle = load_checkpoint_bundle(head_ckpt, device=device)
-        wm_cfg = Step3WMCfg(
-            wm_steps=100,
-            wm_batch=256,
-            wm_lr=1e-4,
-            wm_horizon=8,
-            fast_enc_lr_scale=0.0,
-            slow_enc_lr_scale=attempt_slow_lr,
-            real_est_lin_vel_scale=0.25,
-            real_est_height_scale=0.10,
-            lam_jvp=0.05,
-            min_age=16,
-            seed=142,
-        )
-        wm_res = train_continual_wm_step3_cudagraph(
-            cur_bundle,
-            rep,
-            head_payload["config"]["wm"],
-            wm_pool_specs,
-            wm_cfg,
-            jvp_bank=jvp_bank,
-            sample_wm_fn=sample_wm_slice_paired,
-            use_cudagraph=True,
-        )
-        save_continual_checkpoint(
-            head_payload,
-            cur_bundle,
-            None,
-            wm_it0_ckpt,
-            counters_update={"round_idx": next_round, "task": task_name, "iter": 0, "wm_steps": 100, "slow_enc_lr_scale": attempt_slow_lr},
-        )
+    def _build_attempt_wm_specs(
+        boost_set: set[str] | None,
+        boost_factor: float,
+        hist_utilizations: Mapping[str, float] | None = None,
+    ):
+        if is_task_free:
+            return build_wm100_balanced_pool_specs(
+                old6_gt_wm_pool,
+                old6_rts_wm_pool,
+                nominal_pools,
+                active_train_pool,
+                hist_wm_entries,
+                degraded_boost_names=boost_set,
+                degraded_boost_factor=boost_factor,
+                hist_utilizations=hist_utilizations,
+            )
+        return wm_pool_specs, wm_mixture_summary
 
-        t_g0 = time.time()
-        drift_rts = measure_encoder_and_actor0_drift(cur_bundle, m0_ref, rep, old6_rts_val_pool)
-        drift_gt = measure_encoder_and_actor0_drift(cur_bundle, m0_ref, rep, old6_gt_val_pool)
-        max_actor0_mse = max(float(drift_rts["actor0_old_mse"]), float(drift_gt["actor0_old_mse"]))
-        it0_grad_wm: dict[str, dict[str, float]] = {}
-        it0_grad_wm_degraded = False
+    def _eval_grad_wm_all(b_eval) -> dict[str, dict[str, float]]:
+        out_m: dict[str, dict[str, float]] = {}
         for gt, vp in graduated_val_pools.items():
-            w_m = eval_wm_open_loop_metrics(cur_bundle, rep, vp)
-            it0_grad_wm[gt] = {
+            w_m = eval_wm_open_loop_metrics(b_eval, rep, vp)
+            out_m[gt] = {
                 "lin_vel": float(w_m["h24"]["lin_vel"]),
                 "pitch_deg_cum_rmse": float(w_m["h24"]["pitch_deg_cum_rmse"]),
             }
-            base = graduated_wm_baselines.get(gt)
-            if base:
-                for metric in ("lin_vel", "pitch_deg_cum_rmse"):
-                    bval = float(base.get(metric, 0.0))
-                    if bval > 1e-8 and it0_grad_wm[gt][metric] > bval * 1.10 + 0.002:
-                        it0_grad_wm_degraded = True
+        return out_m
 
-        can_skip_it0_sim = (
-            wm_cfg.fast_enc_lr_scale == 0.0
-            and max_actor0_mse < 5e-5
-            and not it0_grad_wm_degraded
-        )
-        if can_skip_it0_sim:
-            it0_sim_skipped = True
-            it0_eval = None
-            it0_gate_s += time.time() - t_g0
-            wm_attempts.append({
-                "slow_enc_lr_scale": attempt_slow_lr,
-                "actor0_old_mse_rts": float(drift_rts["actor0_old_mse"]),
-                "actor0_old_mse_gt": float(drift_gt["actor0_old_mse"]),
-                "it0_sim_skipped": True,
-                "it0_skip_reason": "fast_lr_0_actor0_mse_lt_5e-5_and_hist_wm_ok",
-                "it0_grad_wm_h24": it0_grad_wm,
-                "it0_grad_wm_degraded": it0_grad_wm_degraded,
+    wm_heal = run_wm100_with_self_healing_annealing(
+        wm_work_bundle,
+        build_specs_fn=_build_attempt_wm_specs,
+        train_wm_fn=lambda b_cur, sp, wcfg: train_continual_wm_step3_cudagraph(
+            b_cur,
+            rep,
+            head_payload["config"]["wm"],
+            sp,
+            wcfg,
+            jvp_bank=jvp_bank,
+            sample_wm_fn=sample_wm_slice_paired,
+            use_cudagraph=True,
+        ),
+        drift_eval_fn=lambda b_cur: (
+            measure_encoder_and_actor0_drift(b_cur, m0_ref, rep, old6_rts_val_pool),
+            measure_encoder_and_actor0_drift(b_cur, m0_ref, rep, old6_gt_val_pool),
+        ),
+        prot_drift_eval_fn=(
+            (lambda b_cur: {
+                bn: measure_encoder_and_actor0_drift(b_cur, head_ref, rep, p_ev)
+                for bn, p_ev in prot_hist_pre_pools
             })
-            slow_lr_used = attempt_slow_lr
-            wm_bundle_in_mem = cur_bundle
-            break
-
-        it0_sim_skipped = False
-        it0_eval = eval_old_and_unloaded_20s_lockstep_gpu(cur_bundle, n_workers=eff_workers, device=device)
-        it0_old3_fall = float(it0_eval["rs_old3_60s"]["fall_pct"])
-        it0_bwd_yaw = float(it0_eval["metrics"]["unl_steady30_bwd04"]["abs_yaw_deg_s"])
-        it0_gate_s += time.time() - t_g0
-        wm_attempts.append({
-            "slow_enc_lr_scale": attempt_slow_lr,
-            "actor0_old_mse_rts": float(drift_rts["actor0_old_mse"]),
-            "actor0_old_mse_gt": float(drift_gt["actor0_old_mse"]),
-            "it0_sim_skipped": False,
-            "it0_old3_fall_pct": it0_old3_fall,
-            "it0_bwd_yaw_abs": it0_bwd_yaw,
-            "it0_grad_wm_h24": it0_grad_wm,
-            "it0_grad_wm_degraded": it0_grad_wm_degraded,
-        })
-        slow_lr_used = attempt_slow_lr
-        if (
-            attempt_slow_lr > 0.0
-            and (
-                it0_bwd_yaw > 0.80
-                or float(drift_rts["actor0_old_mse"]) >= 2.5e-4
-                or float(drift_gt["actor0_old_mse"]) >= 2.5e-4
-                or it0_old3_fall > 2.0
-                or it0_grad_wm_degraded
-            )
-        ):
-            wm_guardrail_fallback = True
-            del cur_bundle
-            continue
-        wm_bundle_in_mem = cur_bundle
-        break
-
-    assert float(drift_rts["actor0_old_mse"]) < 2.5e-4, f"Post-WM@it0 Actor0_old_MSE(RTS) FAILED: {drift_rts}"
-    assert float(drift_gt["actor0_old_mse"]) < 2.5e-4, f"Post-WM@it0 Actor0_old_MSE(GT) FAILED: {drift_gt}"
-    if it0_eval is not None:
-        assert float(it0_eval["rs_old3_60s"]["fall_pct"]) <= 2.0, f"Post-WM@it0 RS Old-3 60s FAILED: {it0_eval['rs_old3_60s']}"
-        assert float(it0_eval["metrics"]["unl_steady30_bwd04"]["abs_yaw_deg_s"]) <= 0.80, (
-            f"Post-WM@it0 |bwd30 yaw| FAILED even after (0.0, 0.0) fallback: {it0_eval['metrics']['unl_steady30_bwd04']}"
-        )
+            if (is_task_free and prot_hist_pre_pools)
+            else None
+        ),
+        grad_wm_eval_fn=_eval_grad_wm_all,
+        it0_sim_fn=lambda b_cur: eval_old_and_unloaded_20s_lockstep_gpu(b_cur, n_workers=eff_workers, device=device),
+        graduated_wm_baselines=graduated_wm_baselines,
+    )
+    wm_attempts = wm_heal["wm_attempts"]
+    wm_guardrail_fallback = bool(wm_heal["wm_guardrail_fallback"])
+    slow_lr_used = float(wm_heal["slow_lr_used"])
+    it0_sim_skipped = bool(wm_heal["it0_sim_skipped"])
+    it0_gate_s = float(wm_heal["it0_gate_s"])
+    wm_res = wm_heal["wm_res"]
+    wm_mixture_summary = wm_heal["wm_mixture_summary"]
+    drift_rts = wm_heal["drift_rts"]
+    drift_gt = wm_heal["drift_gt"]
+    it0_eval = wm_heal["it0_eval"]
+    wm_bundle_in_mem = wm_heal["bundle"]
 
     phase_timings["wm100_s"] = round(time.time() - t_wm0 - it0_gate_s, 2)
     phase_timings["it0_gate_s"] = round(it0_gate_s, 2)
+
+    if not wm_heal["ok"] or wm_bundle_in_mem is None:
+        del old6_gt_wm_pool, old6_rts_wm_pool, wm_pool_specs, wm_work_bundle, m0_ref, head_ref
+        torch.cuda.empty_cache()
+        fail_summary: dict[str, Any] = {
+            "ok": False,
+            "mode": "task_free" if is_task_free else "bucketed",
+            "task_name": task_name,
+            "round_idx_before": round_idx,
+            "round_idx_target": next_round,
+            "policy_id_target": out_policy_id,
+            "sampling_weights": weights,
+            "self_calibrated_coverage": {
+                "wm100_mixture": wm_mixture_summary,
+                "wm_anneal_branch": str(wm_heal.get("anneal_branch", "")),
+                "init_wm_h24_utilizations": dict(wm_heal.get("init_wm_h24_utilizations", {})),
+            },
+            "wm_guardrail_fallback_triggered": True,
+            "wm_slow_enc_lr_scale_used": slow_lr_used,
+            "it0_sim_skipped": it0_sim_skipped,
+            "wm_attempts": wm_attempts,
+            "ppo_runs": {},
+            "selection": {
+                "ok": False,
+                "winner": None,
+                "passing_tags": [],
+                "audited": [],
+                "reason": str(wm_heal.get("reason") or "wm100_it0_guardrail_failed"),
+                "lazy_tier2_evaluated_tags": [],
+                "lazy_tier2_eval_count": 0,
+                "n_tier1_survivors": 0,
+            },
+            "zero_mujoco_warp_verified": ("mujoco_warp" not in sys.modules),
+            "phase_timings_s": phase_timings,
+            "wall_s": round(time.time() - t0, 2),
+        }
+        _atomic_write_json(reports_dir / f"train_select_r{next_round}_{task_name}_FAILED.json", fail_summary)
+        return fail_summary
+
+    save_continual_checkpoint(
+        head_payload,
+        wm_bundle_in_mem,
+        None,
+        wm_it0_ckpt,
+        counters_update={
+            "round_idx": next_round,
+            "task": task_name,
+            "iter": 0,
+            "wm_steps": int(wm_heal["wm_steps_used"]),
+            "wm_lr": float(wm_heal["wm_lr_used"]),
+            "slow_enc_lr_scale": slow_lr_used,
+        },
+    )
 
     del old6_gt_wm_pool, old6_rts_wm_pool, wm_pool_specs
     torch.cuda.empty_cache()
@@ -5074,7 +5973,7 @@ def train_and_select_task(
             wm_bundle_in_mem.history_encoder,
             wm_bundle_in_mem.fast_encoder,
             min_age=16,
-            include_mirror=True,
+            include_mirror=(not _is_mir2x_pool(ep)),
         )
     phase_timings["preextract_s"] = round(time.time() - t_pre0, 2)
 
@@ -5083,7 +5982,21 @@ def train_and_select_task(
     anchor_specs: list[WeightedStartPoolSpec] = []
     self_cal_summary: dict[str, Any] = {}
     prot_hist_eval_cache: list[dict[str, Any]] = []
+    head_prot_peak_it0: float | None = None
     coverage_overlap_cache_pt: Path | None = None
+
+    per_batch_cov: dict[str, dict[str, Any]] = {}
+    anchor_meta: dict[str, Any] = {
+        "has_prot_anc": False,
+        "anchor_weight": 2.0,
+        "anchor_batch": 512,
+        "base_slot_fraction": 1.0,
+        "prot_slot_fraction": 0.0,
+        "base_anchor_effective_stiffness": 2.0,
+        "prot_anchor_effective_stiffness": 0.0,
+        "total_anchor_effective_stiffness": 2.0,
+        "prot_anchor_bucket_shares": {},
+    }
 
     if is_task_free:
         assert base_whitening is not None
@@ -5122,7 +6035,7 @@ def train_and_select_task(
             c_hist=c_hist_all,
             new_pair_partner=partner_new,
             hist_pair_partner=partner_hist_all,
-            k=16,
+            k=1,
         )
 
         # Base Anchor Slot (P_base >= 0.55, w = 2.0 permanently bound to M_0)
@@ -5138,70 +6051,89 @@ def train_and_select_task(
             w_rts_s = 0.50 * p_base
             w_nom_each = 0.0
 
-        # Normalized total anchor stiffness = 2.0 (matching original `ppo_wm.py` anchor_weight=2.0):
-        #   `((P_base * E_base[MSE] + P_prot * E_prot[MSE]) / (P_base + P_prot)) * 2.0`
-        #   - Base (`old6_gt/rts/nom`) occupies `P_base / (P_base + P_prot)` of anchor_batch with `w = 2.0`
-        #   - Protected History occupies `P_prot / (P_base + P_prot)` of anchor_batch proportional to
-        #     `(1 - p_overlap_i) * v_i` with `w = 2.0`
-        has_prot_anc = bool(
-            p_prot > 1e-6
-            and float(cov["V_prot"]) > 1e-6
-            and any(hasattr(ep, "_static_aref") for _, ep, *_ in hist_slices)
-        )
-        anc_denom = max(p_base + p_prot, 1e-6) if has_prot_anc else max(p_base, 1e-6)
-        base_anc_slot_w = (p_base / anc_denom) if has_prot_anc else 1.0
-        base_anc_val = 2.0
-        base_anc_scale = base_anc_slot_w / max(p_base, 1e-6)
-
         start_specs.append(WeightedStartPoolSpec("old6_gt", old6_gt_pool, w_gt_s, anchor_weights=2.0))
         start_specs.append(WeightedStartPoolSpec("old6_rts", old6_rts_pool, w_rts_s, anchor_weights=2.0))
-        anchor_specs.append(WeightedStartPoolSpec("old6_gt", old6_gt_pool, w_gt_s * base_anc_scale, anchor_weights=base_anc_val))
-        anchor_specs.append(WeightedStartPoolSpec("old6_rts", old6_rts_pool, w_rts_s * base_anc_scale, anchor_weights=base_anc_val))
         for bname, ep, _ in nominal_pools:
             start_specs.append(WeightedStartPoolSpec(f"nom:{bname}", ep, w_nom_each, anchor_weights=2.0))
-            anchor_specs.append(WeightedStartPoolSpec(f"nom:{bname}", ep, w_nom_each * base_anc_scale, anchor_weights=base_anc_val))
 
-        # Active Adaptation Slot (P_act >= 0.10): merges D_new [w=0] + overlapping history [p_overlap_i * v_i, w_i]
-        v_new_t = cov["v_new"]
-        v_new_sum = float(v_new_t.sum().item())
-        v_act_tot = max(float(cov["V_act"]), 1e-6)
-        p_act_new = p_act * (v_new_sum / v_act_tot)
+        # Active Adaptation Slot (P_act >= 0.10): guarantees active_new >= 60% * P_act when overlapping
+        # historical samples exist (and 100% * P_act when V_hist_overlap == 0), preventing new-data dilution!
+        # Mechanism M2: within-bucket sampling probabilities use cross-chunk 19D `(z_slow, cmd)` k=16 NN
+        # inverse density (excluding same rts_chunk_id / +-50 frames), while bucket-level volume ratios
+        # retain Parzen `cov["v_new"] / cov["v_hist"]` for exact M-fold duplicate flooding invariance!
+        v_new_vol = cov["v_new"]
+        v_new_m2 = compute_cross_chunk_knn_inv_density(
+            z_new,
+            c_new,
+            base_whitening,
+            orig_traj_ids=tr_new,
+            time_ids=tt_new.long(),
+            chunk_ids=active_train_pool.rts_chunk_id[bb_new, tt_new],
+            pair_partner=partner_new,
+            k=16,
+            min_time_sep=50,
+            power=2.0,
+            clip_low_ratio=0.2,
+            clip_high_ratio=5.0,
+        )
+        v_new_sum = float(v_new_vol.sum().item())
+        v_ov_tot = float((cov["p_overlap_hist"] * cov["v_hist"]).sum().item()) if int(cov["v_hist"].numel()) > 0 else 0.0
+        if v_ov_tot > 1e-6:
+            act_new_share = max(0.60, v_new_sum / max(v_new_sum + v_ov_tot, 1e-6))
+            act_ov_share = 1.0 - act_new_share
+        else:
+            act_new_share = 1.0
+            act_ov_share = 0.0
+        p_act_new = p_act * act_new_share
         start_specs.append(
             WeightedStartPoolSpec(
                 f"act_new:{task_name}",
                 active_train_pool,
                 p_act_new,
-                sample_probs=v_new_t,
+                sample_probs=v_new_m2,
                 anchor_weights=0.0,
                 bb=bb_new,
                 tt=tt_new,
             )
         )
 
-        # Historical Real Batches -> split into overlapping active contribution + protected slot (P_prot) + constant-stiffness anchor
-        per_batch_cov: dict[str, dict[str, Any]] = {}
+        # Historical Real Batches -> split into overlapping active contribution (<= 40% * P_act) + protected slot (P_prot) + anchor
         cov_overlap_payload: dict[str, dict[str, torch.Tensor]] = {}
         hist_eval_entries: list[tuple[str, ExperiencePool, torch.Tensor, torch.Tensor, torch.Tensor]] = []
         v_prot_tot = max(float(cov["V_prot"]), 1e-6)
-        tot_pr_hist = 0.0
         hist_anc_parts: list[tuple[str, ExperiencePool, torch.Tensor, torch.Tensor, torch.Tensor, float]] = []
 
         for bname, ep, bb_h, tt_h, lo, hi in hist_slices:
             p_ov_j = cov["p_overlap_hist"][lo:hi]
             w_j = cov["w_hist"][lo:hi]
-            v_j = cov["v_hist"][lo:hi]
-            ov_mass = p_ov_j * v_j
-            pr_mass = (1.0 - p_ov_j) * v_j
-            ov_sum = float(ov_mass.sum().item())
-            pr_sum = float(pr_mass.sum().item())
+            v_vol_j = cov["v_hist"][lo:hi]
+            tr_h, pt_h = _pool_orig_traj_ids_and_partner(ep, bb_h, tt_h)
+            v_m2_j = compute_cross_chunk_knn_inv_density(
+                ep._pre_z_slow[bb_h, tt_h],  # type: ignore[attr-defined]
+                ep.command[bb_h, tt_h],
+                base_whitening,
+                orig_traj_ids=tr_h,
+                time_ids=tt_h.long(),
+                chunk_ids=ep.rts_chunk_id[bb_h, tt_h],
+                pair_partner=pt_h,
+                k=16,
+                min_time_sep=50,
+                power=2.0,
+                clip_low_ratio=0.2,
+                clip_high_ratio=5.0,
+            )
+            ov_sum = float((p_ov_j * v_vol_j).sum().item())
+            pr_sum = float(((1.0 - p_ov_j) * v_vol_j).sum().item())
+            ov_sample_probs = p_ov_j * v_m2_j
+            pr_sample_probs = (1.0 - p_ov_j) * v_m2_j
 
-            if ov_sum > 1e-6:
+            if ov_sum > 1e-6 and act_ov_share > 1e-6 and v_ov_tot > 1e-6:
                 start_specs.append(
                     WeightedStartPoolSpec(
                         f"act_ov:{bname}",
                         ep,
-                        p_act * (ov_sum / v_act_tot),
-                        sample_probs=ov_mass,
+                        p_act * act_ov_share * (ov_sum / v_ov_tot),
+                        sample_probs=ov_sample_probs,
                         anchor_weights=w_j,
                         bb=bb_h,
                         tt=tt_h,
@@ -5213,15 +6145,14 @@ def train_and_select_task(
                         f"prot:{bname}",
                         ep,
                         p_prot * (pr_sum / v_prot_tot),
-                        sample_probs=pr_mass,
+                        sample_probs=pr_sample_probs,
                         anchor_weights=w_j,
                         bb=bb_h,
                         tt=tt_h,
                     )
                 )
             if hasattr(ep, "_static_aref") and pr_sum > 1e-6:
-                tot_pr_hist += pr_sum
-                hist_anc_parts.append((bname, ep, bb_h, tt_h, pr_mass, pr_sum))
+                hist_anc_parts.append((bname, ep, bb_h, tt_h, pr_sample_probs, pr_sum))
 
             hist_eval_entries.append((bname, ep, bb_h, tt_h, w_j))
             cov_overlap_payload[bname] = {
@@ -5237,32 +6168,42 @@ def train_and_select_task(
                 "frac_protected_w_ge_1": round(float((w_j >= 1.0).float().mean().item()), 4),
                 "v_overlap": round(ov_sum, 2),
                 "v_protected": round(pr_sum, 2),
+                "m2_v_median": round(float(torch.quantile(v_m2_j, 0.50).item()), 5),
+                "m2_v_p95": round(float(torch.quantile(v_m2_j, 0.95).item()), 5),
             }
 
-        if has_prot_anc and tot_pr_hist > 1e-6:
-            prot_anc_slot_w = p_prot / anc_denom
-            for bname, ep, bb_h, tt_h, pr_mass, pr_sum in hist_anc_parts:
-                anchor_specs.append(
-                    WeightedStartPoolSpec(
-                        f"anc_prot:{bname}",
-                        ep,
-                        prot_anc_slot_w * (pr_sum / tot_pr_hist),
-                        sample_probs=pr_mass,
-                        anchor_weights=2.0,
-                        bb=bb_h,
-                        tt=tt_h,
-                    )
-                )
+        bucket_mean_w_map = {str(bn): float(info["mean_w_i"]) for bn, info in per_batch_cov.items()}
+        anchor_specs, anchor_meta = build_task_free_anchor_specs(
+            old6_gt_pool,
+            old6_rts_pool,
+            nominal_pools,
+            p_prot=p_prot,
+            hist_anc_parts=hist_anc_parts,
+            bucket_mean_w=bucket_mean_w_map,
+            dual_stake_beta=0.5,
+        )
 
         if cov_overlap_payload:
             coverage_overlap_cache_pt = stage_dir / "coverage_overlap_cache.pt"
             torch.save(cov_overlap_payload, coverage_overlap_cache_pt)
             prot_hist_eval_cache = _build_protected_hist_eval_cache(head_ref, hist_eval_entries, w_thresh=1.0)
+            if is_warmstart_round and prot_hist_eval_cache:
+                head_prot_peak_it0 = float(
+                    _eval_protected_hist_from_cache(head_ref, prot_hist_eval_cache).get(
+                        "weighted_cum_mse_vs_peak_aref", 0.0
+                    )
+                )
 
         self_cal_summary = {
+            "metric_version": str(cov.get("metric_version", ORTH_CMD_METRIC_VERSION)),
             "q50": round(float(cov["q50"]), 5),
             "q95": round(float(cov["q95"]), 5),
             "sigma_self": round(float(cov["sigma_self"]), 5),
+            "q50_z": round(float(cov.get("q50_z", cov["q50"])), 5),
+            "q95_z": round(float(cov.get("q95_z", cov["q95"])), 5),
+            "sigma_z": round(float(cov.get("sigma_z", cov["sigma_self"])), 5),
+            "q50_c": round(float(cov.get("q50_c", 0.40)), 5),
+            "q95_c": round(float(cov.get("q95_c", 1.00)), 5),
             "sigma_base_50": round(float(base_whitening.sigma_base_50), 5),
             "sigma_base_95": round(float(base_whitening.sigma_base_95), 5),
             "V_prot": round(float(cov["V_prot"]), 3),
@@ -5271,8 +6212,23 @@ def train_and_select_task(
             "P_base": round(p_base, 4),
             "P_prot": round(p_prot, 4),
             "P_act": round(p_act, 4),
-            "total_anchor_effective_stiffness": 2.0,
-            "prot_anchor_effective_stiffness": round(2.0 * (p_prot / anc_denom), 4) if has_prot_anc else 0.0,
+            "ppo_act_new_share": round(act_new_share, 4),
+            "ppo_p_act_new": round(p_act_new, 4),
+            "base_anchor_effective_stiffness": float(anchor_meta["base_anchor_effective_stiffness"]),
+            "prot_anchor_effective_stiffness": float(anchor_meta["prot_anchor_effective_stiffness"]),
+            "total_anchor_effective_stiffness": float(anchor_meta["total_anchor_effective_stiffness"]),
+            "anchor_batch": int(anchor_meta["anchor_batch"]),
+            "prot_anchor_bucket_shares": dict(anchor_meta["prot_anchor_bucket_shares"]),
+            "prot_anchor_bucket_weighting": str(anchor_meta.get("prot_anchor_bucket_weighting", "uniform_x_mean_w")),
+            "prot_anchor_dual_stake_beta": float(anchor_meta.get("prot_anchor_dual_stake_beta", 0.5)),
+            "head_prot_peak_it0": round(float(head_prot_peak_it0), 7) if head_prot_peak_it0 is not None else None,
+            "protected_peak_anchor_limit_eff": (
+                round(min(3.5e-3, max(2.5e-3, float(head_prot_peak_it0) + 5.0e-4)), 7)
+                if head_prot_peak_it0 is not None
+                else 2.5e-3
+            ),
+            "wm_anneal_branch": str(wm_heal.get("anneal_branch", "")),
+            "init_wm_h24_utilizations": dict(wm_heal.get("init_wm_h24_utilizations", {})),
             "wm100_mixture": wm_mixture_summary,
             "per_hist_batch": per_batch_cov,
         }
@@ -5294,11 +6250,9 @@ def train_and_select_task(
     phase_timings["self_cal_s"] = round(time.time() - t_cov0, 3)
 
     # --- Phase 2: Pure-FP32 (`allow_tf32=False`) 3-Seed Parallel PPO-WM with CUDAGraph ---
-    # Uniform fixed candidate save grid (zero per-round special casing!):
-    #   - Cold-start from M_0 (90 iters): (45, 60, 90)
-    #   - All warm-start incremental rounds (round_idx > 0 OR non-M_0 head_model, 60 iters): (30, 45, 60)
-    save_iters = (30, 45, 60) if is_warmstart_round else (45, 60, 90)
-    num_iterations = max(save_iters)
+    # Uniform fixed candidate save grid (`total_iters = 120, save_iters = (60, 90, 120)`):
+    save_iters = (60, 90, 120)
+    num_iterations = 120
     wm_it0_payload = torch.load(wm_it0_ckpt, map_location="cpu", weights_only=False)
 
     candidates: list[dict[str, Any]] = []
@@ -5322,10 +6276,12 @@ def train_and_select_task(
         lr_max=2e-4,
         max_actor_lr=1e-4,
         desired_kl=0.008,
-        kl_mode="max_sub",
+        desired_kl_prot=0.008,
+        desired_kl_act=0.018,
+        kl_mode="decoupled",
         entropy_coef=0.0,
-        anchor_weight=2.0,
-        anchor_batch=512,
+        anchor_weight=float(anchor_meta["anchor_weight"]),
+        anchor_batch=int(anchor_meta["anchor_batch"]),
         mirror_loss_weight=1.5,
         min_age=16,
         reset_on_done=True,
@@ -5356,9 +6312,24 @@ def train_and_select_task(
     reusable_wm_env = build_reusable_wm_imagination_env(wm_bundle_in_mem, rep, tmp_env)
     active_val_imag_cache = precompute_wm_imagination_cache(wm_bundle_in_mem, active_val_pool, max_starts=1024)
     hist_val_imag_caches: dict[str, dict[str, Any]] = {}
+    protected_hist_buckets: list[str] = []
+    protected_hist_it0_imag: dict[str, float] = {}
     if is_task_free and graduated_val_pools:
         for gt, vp in graduated_val_pools.items():
             hist_val_imag_caches[gt] = precompute_wm_imagination_cache(wm_bundle_in_mem, vp, max_starts=1024)
+            mean_ov_gt = float(per_batch_cov.get(gt, {}).get("mean_p_overlap", 1.0))
+            if mean_ov_gt < 0.5:
+                protected_hist_buckets.append(gt)
+                it0_im = eval_real_pool_wm_imagination_from_cache(
+                    wm_bundle_in_mem, reusable_wm_env, hist_val_imag_caches[gt]
+                )
+                protected_hist_it0_imag[gt] = round(float(it0_im["img_return_total"]), 5)
+        self_cal_summary["protected_hist_buckets"] = list(protected_hist_buckets)
+        self_cal_summary["protected_hist_it0_imag"] = dict(protected_hist_it0_imag)
+    elif is_task_free:
+        protected_hist_buckets = [
+            gt for gt in graduated_tasks if float(per_batch_cov.get(gt, {}).get("mean_p_overlap", 1.0)) < 0.5
+        ]
     tier1_preextract_s = time.time() - t_t1pre0
 
     def _on_save_multi(seed_val: int, it: int, b_cur, critic_cur, meta: dict[str, Any]):
@@ -5366,7 +6337,7 @@ def train_and_select_task(
         t_cb0 = time.time()
         tag = f"r{next_round}_{task_name}_s{seed_val}_it{it:03d}"
 
-        # Step 1 (<2ms): Run ALL Tier-1 hard gates BEFORE any disk save or H=24 WM imagination rollout!
+        # Step 1 (<2ms): Run fast anchor/WM/equivariance Tier-1 checks BEFORE H=24 WM imagination rollout!
         anc_stats = eval_static_anchor_from_cache(b_cur, static_anchor_eval_cache)
         head_step_stats = (
             eval_head_step_anchor_from_cache(b_cur, head_step_anchor_cache)
@@ -5374,6 +6345,7 @@ def train_and_select_task(
             else {}
         )
         prot_hist_stats = _eval_protected_hist_from_cache(b_cur, prot_hist_eval_cache) if prot_hist_eval_cache else {}
+        per_bucket_raw_step = dict(prot_hist_stats.get("per_bucket_raw_step_mse", {})) if isinstance(prot_hist_stats, dict) else {}
         knee_sym = eval_lr_knee_symmetry_from_cache(b_cur, knee_sym_eval_cache)
         wb_base_sym = eval_whole_body_symmetry_from_cache(b_cur, wb_base_sym_cache)
         wb_nom_sym = eval_whole_body_symmetry_from_cache(b_cur, wb_nom_sym_cache) if wb_nom_sym_cache is not None else None
@@ -5388,6 +6360,8 @@ def train_and_select_task(
             "static_anchor_mse": anc_stats,
             "head_step_anchor_mse": head_step_stats,
             "protected_hist_anchor_mse": prot_hist_stats,
+            "per_bucket_raw_step_mse": per_bucket_raw_step,
+            "per_bucket_prot_step_mse": dict(per_bucket_raw_step),
             "graduated_wm_h24": shared_grad_wm,
             "active_holdout_imag": None,
             "hist_holdout_imag": {},
@@ -5395,7 +6369,7 @@ def train_and_select_task(
             "base_whole_body_sym": wb_base_sym,
             "nominal_whole_body_sym": wb_nom_sym,
         }
-        t1_check = evaluate_tier1_gate(
+        t1_fast = evaluate_tier1_gate(
             cand_rec,
             graduated_tasks=graduated_tasks,
             graduated_wm_baselines=graduated_wm_baselines,
@@ -5406,16 +6380,49 @@ def train_and_select_task(
             round_idx_target=next_round,
             is_warmstart_round=is_warmstart_round,
             head_old_anchor_mse=head_old_anchor_mse,
+            head_prot_peak_it0=head_prot_peak_it0,
+            protected_hist_buckets=protected_hist_buckets if is_task_free else None,
         )
-        cand_rec["tier1_precheck"] = t1_check
+        cand_rec["tier1_precheck"] = t1_fast
 
-        if not t1_check["pass"]:
+        if not t1_fast["pass"]:
             cand_rec["skipped_disk_and_imag_on_tier1_fail"] = True
             candidates.append(cand_rec)
             tier1_callback_s += time.time() - t_cb0
             return ""
 
-        # Step 2 (survivors only): Save checkpoint to disk + run zero-TCN pre-extracted H=24 imagination scoring!
+        # Step 2 (anchor/equivariance survivors): Zero-TCN H=24 imagination scoring + protected imag-return check!
+        cand_rec["active_holdout_imag"] = eval_real_pool_wm_imagination_from_cache(
+            b_cur, reusable_wm_env, active_val_imag_cache
+        )
+        hist_imag: dict[str, Any] = {}
+        if is_task_free and hist_val_imag_caches:
+            for gt, vcache in hist_val_imag_caches.items():
+                hist_imag[gt] = eval_real_pool_wm_imagination_from_cache(b_cur, reusable_wm_env, vcache)
+        cand_rec["hist_holdout_imag"] = hist_imag
+
+        t1_full = evaluate_tier1_gate(
+            cand_rec,
+            graduated_tasks=graduated_tasks,
+            graduated_wm_baselines=graduated_wm_baselines,
+            graduated_head_anchor_mse=graduated_head_anchor_mse,
+            graduated_round_ages=graduated_round_ages,
+            task_free_mode=is_task_free,
+            base_anchor_names=base_anchor_names,
+            round_idx_target=next_round,
+            is_warmstart_round=is_warmstart_round,
+            head_old_anchor_mse=head_old_anchor_mse,
+            head_prot_peak_it0=head_prot_peak_it0,
+            protected_hist_buckets=protected_hist_buckets if is_task_free else None,
+            protected_hist_it0_imag=protected_hist_it0_imag if is_task_free else None,
+        )
+        cand_rec["tier1_precheck"] = t1_full
+        if not t1_full["pass"]:
+            cand_rec["skipped_disk_on_tier1_imag_fail"] = True
+            candidates.append(cand_rec)
+            tier1_callback_s += time.time() - t_cb0
+            return ""
+
         ckpt_p = ckpt_dir / f"{tag}.pt"
         save_continual_checkpoint(
             wm_it0_payload,
@@ -5426,17 +6433,19 @@ def train_and_select_task(
         )
         cand_rec["ckpt_path"] = str(ckpt_p)
         cand_rec["ckpt_sha256_short"] = sha256_short(ckpt_p)
-        cand_rec["active_holdout_imag"] = eval_real_pool_wm_imagination_from_cache(
-            b_cur, reusable_wm_env, active_val_imag_cache
-        )
-        hist_imag: dict[str, Any] = {}
-        if is_task_free and hist_val_imag_caches:
-            for gt, vcache in hist_val_imag_caches.items():
-                hist_imag[gt] = eval_real_pool_wm_imagination_from_cache(b_cur, reusable_wm_env, vcache)
-        cand_rec["hist_holdout_imag"] = hist_imag
         candidates.append(cand_rec)
         tier1_callback_s += time.time() - t_cb0
         return str(ckpt_p)
+
+    # Mechanism M3: Exact affine `z_slow` column input-scale preconditioning from fixed `base_whitening_stats`
+    # (0 ONNX changes — folded into Actor/Critic first Linear on init and unfolded cleanly on checkpoint save!)
+    z_slow_mean_precond: torch.Tensor | None = None
+    z_slow_scale_precond: torch.Tensor | None = None
+    if is_task_free and base_whitening is not None:
+        z_slow_mean_precond = base_whitening.z_mean.to(device)
+        z_slow_scale_precond = torch.clamp(0.8 / base_whitening.z_std.to(device), min=1.0, max=6.0)
+        self_cal_summary["m3_z_slow_scale_min"] = round(float(z_slow_scale_precond.min().item()), 4)
+        self_cal_summary["m3_z_slow_scale_max"] = round(float(z_slow_scale_precond.max().item()), 4)
 
     multi_out = train_ppo_wm_batched3_pure_fp32(
         wm_bundle_in_mem,
@@ -5450,6 +6459,9 @@ def train_and_select_task(
         save_iters=save_iters,
         save_callback=_on_save_multi,
         use_cudagraph=True,
+        z_slow_mean=z_slow_mean_precond,
+        z_slow_scale=z_slow_scale_precond,
+        use_delta_mirror=True,
     )
     ppo_runs = multi_out["per_seed"]
     phase_timings["ppo_3seed_s"] = round(float(multi_out["train_wall_s"]) - tier1_callback_s, 2)
@@ -5522,6 +6534,11 @@ def train_and_select_task(
         export_thread = threading.Thread(target=_bg_export_top1, daemon=True)
         export_thread.start()
 
+    # Mechanism M4: Evaluate Top-3 Tier-1 survivors on C-MuJoCo Tier-2 (collecting up to 3 Tier-2 PASS
+    # candidates so `select_winning_candidate` can pick by stability-margin `final_score` instead of
+    # stopping on a cliff-edge #1!).
+    tier2_top_k = 3
+    t2_pass_cnt = 0
     for c in ranked_t1:
         tier2_evaluated_tags.append(str(c["tag"]))
         t2_raw = eval_old_and_unloaded_20s_lockstep_gpu(
@@ -5532,7 +6549,9 @@ def train_and_select_task(
         )
         c["tier2_raw"] = t2_raw
         if evaluate_tier2_gate(t2_raw)["pass"]:
-            break
+            t2_pass_cnt += 1
+            if t2_pass_cnt >= tier2_top_k:
+                break
 
     phase_timings["tier2_lazy_s"] = round(time.time() - t_t20, 2)
 
@@ -5547,6 +6566,9 @@ def train_and_select_task(
         round_idx_target=next_round,
         is_warmstart_round=is_warmstart_round,
         head_old_anchor_mse=head_old_anchor_mse,
+        head_prot_peak_it0=head_prot_peak_it0,
+        protected_hist_buckets=protected_hist_buckets if is_task_free else None,
+        protected_hist_it0_imag=protected_hist_it0_imag if is_task_free else None,
     )
     selection["lazy_tier2_evaluated_tags"] = tier2_evaluated_tags
     selection["lazy_tier2_eval_count"] = len(tier2_evaluated_tags)

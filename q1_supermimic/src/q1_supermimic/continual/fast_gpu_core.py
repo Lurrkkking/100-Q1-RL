@@ -589,6 +589,10 @@ def train_continual_wm_step3_cudagraph(
         out_tot.copy_(total.detach())
 
     n_steps = int(cfg.wm_steps)
+    swa_tail_frac = max(0.0, min(0.5, float(getattr(cfg, "wm_swa_tail_frac", 0.0))))
+    swa_start = max(0, min(n_steps - 1, int(round(n_steps * (1.0 - swa_tail_frac))))) if (swa_tail_frac > 0.0 and n_steps >= 4) else n_steps
+    swa_accum: list[torch.Tensor] | None = None
+    swa_count = 0
     loss_hist: list[dict[str, Any]] = []
     graph: torch.cuda.CUDAGraph | None = None
     can_graph = bool(use_cudagraph and is_cuda and n_steps >= 6)
@@ -610,6 +614,20 @@ def train_continual_wm_step3_cudagraph(
                 }
             )
 
+    def _maybe_accum_swa(step_idx: int) -> None:
+        nonlocal swa_accum, swa_count
+        if step_idx < swa_start:
+            return
+        with torch.no_grad():
+            if swa_accum is None:
+                swa_accum = [p.detach().float().clone() for p in train_params]
+            else:
+                torch._foreach_add_(
+                    swa_accum,
+                    [p.detach() if p.dtype == torch.float32 else p.detach().float() for p in train_params],
+                )
+            swa_count += 1
+
     if can_graph:
         # 3 real warmup steps (steps 0, 1, 2) on side stream -> capture step 3 -> replay steps 4..n_steps-1
         # Keep `_draw_step_inputs()` on the default stream so CUDA Philox RNG matches eager execution bit-for-bit!
@@ -622,6 +640,7 @@ def train_continual_wm_step3_cudagraph(
                 _step_body()
             torch.cuda.current_stream(device).wait_stream(s_cap)
             _record(st_i)
+            _maybe_accum_swa(st_i)
 
         _copy_in(_draw_step_inputs())
         graph = torch.cuda.CUDAGraph()
@@ -630,19 +649,27 @@ def train_continual_wm_step3_cudagraph(
         # Capture itself does not execute kernels on CUDA; replay executes step 3
         graph.replay()
         _record(3)
+        _maybe_accum_swa(3)
         for st_i in range(4, n_steps):
             _copy_in(_draw_step_inputs())
             graph.replay()
             _record(st_i)
-        torch.cuda.synchronize(device)
+            _maybe_accum_swa(st_i)
     else:
         for st_i in range(n_steps):
             if st_i > 0:
                 _copy_in(_draw_step_inputs())
             _step_body()
             _record(st_i)
-        if is_cuda:
-            torch.cuda.synchronize(device)
+            _maybe_accum_swa(st_i)
+
+    if swa_accum is not None and swa_count > 1:
+        inv_n = 1.0 / float(swa_count)
+        with torch.no_grad():
+            for p, acc in zip(train_params, swa_accum):
+                p.copy_((acc * inv_n).to(dtype=p.dtype))
+    if is_cuda:
+        torch.cuda.synchronize(device)
 
     return {
         "wm_time_s": round(time.perf_counter() - t_start, 3),
@@ -650,6 +677,8 @@ def train_continual_wm_step3_cudagraph(
         "fast_enc_lr_scale": fast_scale,
         "slow_enc_lr_scale": slow_scale,
         "cudagraph_used": bool(graph is not None),
+        "swa_tail_frac": round(swa_tail_frac, 4),
+        "swa_count": int(swa_count),
         "loss_hist": loss_hist,
     }
 
@@ -760,6 +789,9 @@ class BatchedKSeedActorCritic(nn.Module):
         std_min: float = 0.03,
         std_max: float = 0.25,
         v_max: float = 50.0,
+        z_slow_mean: torch.Tensor | None = None,
+        z_slow_scale: torch.Tensor | None = None,
+        z_slow_dim: int = 16,
     ) -> None:
         super().__init__()
         K = int(k_seeds)
@@ -768,6 +800,7 @@ class BatchedKSeedActorCritic(nn.Module):
         self.action_bound = float(base_actor.action_bound)
         self.history_length = int(base_actor.history_length)
         self.context_dim = int(base_actor.context_dim)
+        self.z_slow_dim = int(z_slow_dim)
         self.log_std_min = math.log(float(std_min))
         self.log_std_max = math.log(float(std_max))
         self.v_max = float(v_max)
@@ -798,6 +831,54 @@ class BatchedKSeedActorCritic(nn.Module):
         self.register_buffer("inv_cmd_std", (1.0 / (base_actor.cmd_normalizer._std.detach().float() + float(getattr(base_actor.cmd_normalizer, "eps", 1e-2)))).clone())
         self.register_buffer("_dof_mirror_perm", torch.tensor(Q1_MIRROR_DOF_PERM, dtype=torch.long, device=dev))
 
+        # Mechanism M3: Exact affine column preconditioning on `z_slow` (0 ONNX changes):
+        #   z_norm = (z_slow - z_mean) * s_z ; W'_z = W_z / s_z ; b' = b + W_z @ z_mean
+        # Unfolded cleanly back to standard unscaled `(W_z, b)` in `export_seed_to_modules`.
+        self.actor_z_lo = int(base_actor.history_length * base_actor.obs_dim + base_actor.cmd_embed_dim)
+        self.actor_z_hi = self.actor_z_lo + self.z_slow_dim
+        self.critic_z_lo = int(base_critic[0].in_features) - int(self.context_dim)
+        self.critic_z_hi = self.critic_z_lo + self.z_slow_dim
+        if z_slow_scale is not None:
+            sz = z_slow_scale.to(device=dev, dtype=torch.float32).reshape(self.z_slow_dim)
+            zm = (
+                z_slow_mean.to(device=dev, dtype=torch.float32).reshape(self.z_slow_dim)
+                if z_slow_mean is not None
+                else torch.zeros((self.z_slow_dim,), dtype=torch.float32, device=dev)
+            )
+            self.use_z_precond = True
+            self.register_buffer("_z_slow_mean", zm.clone())
+            self.register_buffer("_z_slow_scale", sz.clone())
+
+            ctx_m = torch.zeros((self.context_dim,), dtype=torch.float32, device=dev)
+            ctx_m[: self.z_slow_dim] = zm
+            ctx_s = torch.ones((self.context_dim,), dtype=torch.float32, device=dev)
+            ctx_s[: self.z_slow_dim] = sz
+            self.register_buffer("_ctx_mean", ctx_m)
+            self.register_buffer("_ctx_scale", ctx_s)
+
+            cri_m = torch.zeros((int(base_critic[0].in_features),), dtype=torch.float32, device=dev)
+            cri_m[self.critic_z_lo : self.critic_z_hi] = zm
+            cri_s = torch.ones((int(base_critic[0].in_features),), dtype=torch.float32, device=dev)
+            cri_s[self.critic_z_lo : self.critic_z_hi] = sz
+            self.register_buffer("_cri_mean", cri_m)
+            self.register_buffer("_cri_scale", cri_s)
+
+            with torch.no_grad():
+                zm64 = zm.double()
+                sz64 = sz.double().unsqueeze(0)
+                for k in range(K):
+                    a_lin = self.actors[k].mlp[0]
+                    aw64 = a_lin.weight[:, self.actor_z_lo : self.actor_z_hi].double()
+                    a_lin.bias.copy_((a_lin.bias.double() + aw64 @ zm64).float())
+                    a_lin.weight[:, self.actor_z_lo : self.actor_z_hi].copy_((aw64 / sz64).float())
+
+                    c_lin = self.critics[k][0]
+                    cw64 = c_lin.weight[:, self.critic_z_lo : self.critic_z_hi].double()
+                    c_lin.bias.copy_((c_lin.bias.double() + cw64 @ zm64).float())
+                    c_lin.weight[:, self.critic_z_lo : self.critic_z_hi].copy_((cw64 / sz64).float())
+        else:
+            self.use_z_precond = False
+
     def actor_mean_seed(self, k: int, history: torch.Tensor, command: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
         """Pure-FP32 forward for single seed `k`: `[N, H, 72]`, `[N, 3]`, `[N, 24]` -> `[N, 22]`."""
         act = self.actors[k]
@@ -805,7 +886,8 @@ class BatchedKSeedActorCritic(nn.Module):
         h_n = (history - self.obs_mean.view(1, 1, 72)) * self.inv_obs_std.view(1, 1, 72)
         c_n = (command - self.cmd_mean.view(1, 3)) * self.inv_cmd_std.view(1, 3)
         cmd_emb = act.cmd_encoder(c_n)
-        x = torch.cat([h_n.reshape(N, -1), cmd_emb, context], dim=-1)
+        ctx_in = ((context - self._ctx_mean.unsqueeze(0)) * self._ctx_scale.unsqueeze(0)) if self.use_z_precond else context
+        x = torch.cat([h_n.reshape(N, -1), cmd_emb, ctx_in], dim=-1)
         raw = act.mlp(x)
         return self.action_bound * torch.tanh(raw / self.action_bound)
 
@@ -831,7 +913,8 @@ class BatchedKSeedActorCritic(nn.Module):
         return torch.stack([self.current_std_seed(k) for k in range(self.K)], dim=0)  # [K, 22]
 
     def critic_value_seed(self, k: int, critic_obs: torch.Tensor) -> torch.Tensor:
-        return self.critics[k](critic_obs).clamp(max=self.v_max)
+        cri_in = ((critic_obs - self._cri_mean.unsqueeze(0)) * self._cri_scale.unsqueeze(0)) if self.use_z_precond else critic_obs
+        return self.critics[k](cri_in).clamp(max=self.v_max)
 
     def critic_value(self, critic_obs: torch.Tensor) -> torch.Tensor:
         """Pure-FP32 forward across all K seeds: `[K, N, 81]` -> `[K, N, 1]`."""
@@ -846,7 +929,10 @@ class BatchedKSeedActorCritic(nn.Module):
             [mirror_q1_rep_state(critic_obs[:, :54]), mirror_q1_command(critic_obs[:, 54:57]), mir_ctx],
             dim=-1,
         )
-        v_both = self.critics[k](torch.cat([critic_obs, cri_m], dim=0)).clamp(max=self.v_max)
+        both = torch.cat([critic_obs, cri_m], dim=0)
+        if self.use_z_precond:
+            both = (both - self._cri_mean.unsqueeze(0)) * self._cri_scale.unsqueeze(0)
+        v_both = self.critics[k](both).clamp(max=self.v_max)
         return v_both[:n], v_both[n:]
 
     def critic_value_equiv_seed(
@@ -864,9 +950,21 @@ class BatchedKSeedActorCritic(nn.Module):
 
     @torch.no_grad()
     def export_seed_to_modules(self, k: int, base_actor, base_critic: nn.Sequential) -> tuple[Any, nn.Sequential]:
-        """Unpack seed `k` into standalone `(Q1TaskActor, Q1Critic)` for checkpoint saving / ONNX / eval."""
+        """Unpack seed `k` into standalone `(Q1TaskActor, Q1Critic)`, unfolding any `z_slow` preconditioning."""
         act = copy.deepcopy(self.actors[k])
         cri = copy.deepcopy(self.critics[k])
+        if self.use_z_precond:
+            zm64 = self._z_slow_mean.double()
+            sz64 = self._z_slow_scale.double().unsqueeze(0)
+            a_lin = act.mlp[0]
+            aw64 = a_lin.weight[:, self.actor_z_lo : self.actor_z_hi].double() * sz64
+            a_lin.weight[:, self.actor_z_lo : self.actor_z_hi].copy_(aw64.float())
+            a_lin.bias.copy_((a_lin.bias.double() - aw64 @ zm64).float())
+
+            c_lin = cri[0]
+            cw64 = c_lin.weight[:, self.critic_z_lo : self.critic_z_hi].double() * sz64
+            c_lin.weight[:, self.critic_z_lo : self.critic_z_hi].copy_(cw64.float())
+            c_lin.bias.copy_((c_lin.bias.double() - cw64 @ zm64).float())
         return act, cri
 
 
@@ -924,6 +1022,42 @@ class WeightedStartPoolSpec:
     # Cached (bb, tt) valid starts on GPU
     bb: torch.Tensor | None = None
     tt: torch.Tensor | None = None
+    # Optional dual-stake equivariant origin-restoring anchor mixing coefficient beta in [0, 1].
+    # When > 0 on paired `(orig, mir)` anchor batches:
+    #   a_target = ((1 - beta) * a_head_eq_it0 + beta * a_grad_eq) + a_head_anti_it0
+    dual_stake_beta: float = 0.0
+
+
+def compute_dual_stake_equivariant_anchor(
+    a_head_pair: torch.Tensor,
+    a_grad_pair: torch.Tensor,
+    beta: float = 0.5,
+) -> torch.Tensor:
+    """Build paired `(orig, mir)` dual-stake anchor targets in `[..., 2, action_dim]` layout.
+
+    Decomposes both `a_head_it0` and `a_grad` (`_static_aref`) into equivariant and antisymmetric
+    components under `mirror_q1_dof`, keeping `a_head_anti_it0` verbatim (strictly zero `it=0`
+    antisymmetric shock) while pulling the equivariant subspace toward `a_grad_eq` with factor `beta`.
+    """
+    b = float(max(0.0, min(1.0, beta)))
+    ho = a_head_pair[..., 0, :]
+    hm = a_head_pair[..., 1, :]
+    go = a_grad_pair[..., 0, :]
+    gm = a_grad_pair[..., 1, :]
+
+    m_hm = mirror_q1_dof(hm)
+    m_ho = mirror_q1_dof(ho)
+    h_eq_o = 0.5 * (ho + m_hm)
+    h_anti_o = 0.5 * (ho - m_hm)
+    h_eq_m = 0.5 * (hm + m_ho)
+    h_anti_m = 0.5 * (hm - m_ho)
+
+    g_eq_o = 0.5 * (go + mirror_q1_dof(gm))
+    g_eq_m = 0.5 * (gm + mirror_q1_dof(go))
+
+    tgt_o = ((1.0 - b) * h_eq_o + b * g_eq_o) + h_anti_o
+    tgt_m = ((1.0 - b) * h_eq_m + b * g_eq_m) + h_anti_m
+    return torch.stack([tgt_o, tgt_m], dim=-2)
 
 
 def _prepare_weighted_start_spec(spec: WeightedStartPoolSpec, min_age: int) -> None:
@@ -1072,6 +1206,91 @@ def _gather_preextracted_start_batch(
     return out
 
 
+def _is_mir2x_pool(pool: ExperiencePool) -> bool:
+    b_tot = int(pool.state_57.shape[0])
+    return bool(getattr(pool, "_is_mirrored_2x", False)) and (b_tot >= 2) and (b_tot % 2 == 0)
+
+
+@torch.no_grad()
+def _gather_pair_batch(
+    spec: WeightedStartPoolSpec,
+    idx_orig: torch.Tensor,
+    history_length: int,
+    enable_mirror: bool,
+    *,
+    include_aref: bool = False,
+) -> dict[str, torch.Tensor]:
+    """Gather exact `(orig, mir)` twin pairs in `[half, 2, ...]` layout (Mechanism M1).
+
+    - On `mir2x` pools: directly indexes `(b_o, t_o)` and `(b_o + N_raw, t_o)`, fetching RAW
+      `pool._static_aref[b_o, t_o]` and RAW `pool._static_aref[b_o + N_raw, t_o]` (exact deployed
+      `mu(x)` anchor contract without `mirror_q1_dof(a_ref_o)` distortion) and using the exact
+      mirrored trajectory's pre-extracted latents `(z_slow[b_m], z_fast[b_m])`.
+    - On single-sided non-`mir2x` pools (unit-test fallback): builds mirror twins via
+      `_mirror_start_batch` using pre-extracted `(_pre_z_slow_mir, _pre_z_fast_mir)`.
+    """
+    pool = spec.pool
+    dev = pool.device
+    if _is_mir2x_pool(pool):
+        b_tot = int(pool.state_57.shape[0])
+        n_orig = b_tot // 2
+        b_o = spec.bb[idx_orig]  # type: ignore[index]
+        t_o = spec.tt[idx_orig]  # type: ignore[index]
+        b_m = torch.where(b_o < n_orig, b_o + n_orig, b_o - n_orig)
+        b_pair = torch.stack([b_o, b_m], dim=1)  # [half, 2]
+        t_pair = torch.stack([t_o, t_o], dim=1)  # [half, 2]
+        bf = b_pair.reshape(-1)
+        tf = t_pair.reshape(-1)
+        half = int(b_o.shape[0])
+
+        ep_start = pool.starts[bf, tf]
+        offsets = torch.arange(-(history_length - 1), 1, device=dev, dtype=torch.long).unsqueeze(0)
+        t_win = (tf.unsqueeze(1) + offsets).clamp(min=ep_start.unsqueeze(1))
+        b_win = bf.unsqueeze(1).expand(-1, history_length)
+        sw = pool.actor72[b_win, t_win].view(half, 2, history_length, 72)
+        pad_mask = ((tf.unsqueeze(1) + offsets) < ep_start.unsqueeze(1)).view(half, 2, history_length)
+
+        zs = pool._pre_z_slow[bf, tf].view(half, 2, -1)  # type: ignore[attr-defined]
+        zf = pool._pre_z_fast[bf, tf].view(half, 2, -1)  # type: ignore[attr-defined]
+        w_o = spec._w_vec[idx_orig]  # type: ignore[attr-defined]
+        w_p = torch.stack([w_o, w_o], dim=1)
+
+        out: dict[str, torch.Tensor] = {
+            "state": pool.state_57[bf, tf].view(half, 2, -1),
+            "prev_action": pool.prev_action[bf, tf].view(half, 2, -1),
+            "command": pool.command[bf, tf].view(half, 2, 3),
+            "sensor_window": sw,
+            "pad_mask": pad_mask,
+            "z_slow": zs,
+            "z_fast": zf,
+            "sim_ctx": torch.cat([zs, zf], dim=-1),
+            "anchor_w": w_p,
+        }
+        if enable_mirror:
+            out["z_slow_mir"] = torch.stack([zs[:, 1], zs[:, 0]], dim=1)
+            out["z_fast_mir"] = torch.stack([zf[:, 1], zf[:, 0]], dim=1)
+        if include_aref:
+            out["a_ref"] = pool._static_aref[bf, tf].to(dev).view(half, 2, -1)  # type: ignore[attr-defined]
+        return out
+
+    # Non-mir2x fallback using pre-extracted mirror latents
+    d_o = _gather_preextracted_start_batch(spec, idx_orig, history_length, enable_mirror=True)
+    d_m = _mirror_start_batch(d_o, enable_mirror=enable_mirror)
+    out_fb: dict[str, torch.Tensor] = {}
+    keys = ("state", "prev_action", "command", "sensor_window", "pad_mask", "z_slow", "z_fast", "sim_ctx", "anchor_w")
+    for kk in keys:
+        out_fb[kk] = torch.stack([d_o[kk], d_m[kk]], dim=1)
+    if enable_mirror:
+        out_fb["z_slow_mir"] = torch.stack([d_o["z_slow_mir"], d_m["z_slow_mir"]], dim=1)
+        out_fb["z_fast_mir"] = torch.stack([d_o["z_fast_mir"], d_m["z_fast_mir"]], dim=1)
+    if include_aref:
+        b = spec.bb[idx_orig]  # type: ignore[index]
+        t = spec.tt[idx_orig]  # type: ignore[index]
+        a_ref_o = pool._static_aref[b, t].to(dev)  # type: ignore[attr-defined]
+        out_fb["a_ref"] = torch.stack([a_ref_o, mirror_q1_dof(a_ref_o)], dim=1)
+    return out_fb
+
+
 def train_ppo_wm_batched3_pure_fp32(
     base_bundle,
     rep,
@@ -1085,8 +1304,12 @@ def train_ppo_wm_batched3_pure_fp32(
     save_iters: tuple[int, ...] = (60,),
     save_callback: Callable[[int, int, Any, nn.Module, dict[str, Any]], Any] | None = None,
     use_cudagraph: bool = True,
+    z_slow_mean: torch.Tensor | None = None,
+    z_slow_scale: torch.Tensor | None = None,
+    use_delta_mirror: bool = True,
 ) -> dict[str, Any]:
-    """Pure-FP32 (`allow_tf32=False`) K-seed `torch.bmm` + CUDAGraph PPO-WM with sample-level soft anchoring."""
+    """Pure-FP32 (`allow_tf32=False`) K-seed CUDAGraph PPO-WM with strict M1 paired sampling/noise,
+    Equivariant-Delta Mirror Loss, raw `mu(x)` anchoring, and optional M3 affine `z_slow` preconditioning."""
     from q1_supermimic.algo.q1_models import build_q1_critic
 
     seed_list = [int(s) for s in seeds]
@@ -1106,10 +1329,13 @@ def train_ppo_wm_batched3_pure_fp32(
         N = int(cfg.num_envs)
         H = int(cfg.horizon)
         H_a = int(base_bundle.history_length)
-        eff_ctx = int(base_bundle.history_encoder.output_dim + base_bundle.fast_encoder.output_dim)
+        dz_s = int(base_bundle.history_encoder.output_dim)
+        dz_f = int(base_bundle.fast_encoder.output_dim)
+        eff_ctx = dz_s + dz_f
         action_dim = int(base_bundle.actor.action_dim)
         action_bound = float(base_bundle.actor.action_bound)
         enable_mirror = bool(cfg.mirror_loss_weight > 0.0)
+        eff_delta_mirror = bool(enable_mirror and use_delta_mirror)
         cfg_d = payload["config"]
 
         # Prepare valid start indices & sampling CDFs once
@@ -1120,20 +1346,20 @@ def train_ppo_wm_batched3_pure_fp32(
         for sp in active_anchor_specs:
             _prepare_weighted_start_spec(sp, cfg.min_age)
 
-        # Enforce exact (orig, mir) twin-paired rollout sampling whenever N is even and mirror latents are available:
-        #   - Env indices `[0 .. half_N - 1]` are sampled original starts (`orig_only=True` on 2x mirrored pools)
-        #   - Env indices `[half_N .. N - 1]` are their EXACT left/right mirror twins sharing the same sampled indices.
+        # Enforce strict interleaved `(env 2p, env 2p+1)` paired rollout sampling whenever N is even
+        # and every start pool is either `mir2x` or has pre-extracted mirror latents!
         paired_rollout = bool(
             N >= 2
             and (N % 2 == 0)
             and all(
-                hasattr(sp.pool, "_pre_z_slow_mir") and hasattr(sp.pool, "_pre_z_fast_mir")
+                _is_mir2x_pool(sp.pool)
+                or (hasattr(sp.pool, "_pre_z_slow_mir") and hasattr(sp.pool, "_pre_z_fast_mir"))
                 for sp in active_start_specs
             )
         )
         half_N = N // 2 if paired_rollout else N
 
-        # Allocate exact integer env counts per start spec summing to half_N (paired) or N (fallback)
+        # Allocate exact integer pair counts per start spec summing to half_N (paired) or N (fallback)
         s_sum = sum(sp.slot_fraction for sp in active_start_specs)
         slot_counts = [int(round(half_N * (sp.slot_fraction / s_sum))) for sp in active_start_specs]
         diff = half_N - sum(slot_counts)
@@ -1183,6 +1409,13 @@ def train_ppo_wm_batched3_pure_fp32(
             base_bundle.amp_module.discriminator.eval()
             base_bundle.amp_module.discriminator.requires_grad_(False)
 
+        # Frozen it=0 head actor for Equivariant-Delta Mirror Loss & dual-stake P_prot anchors
+        has_dual_stake_anc = any(float(getattr(sp, "dual_stake_beta", 0.0)) > 0.0 for sp in active_anchor_specs)
+        frozen_head_actor = None
+        if eff_delta_mirror or has_dual_stake_anc:
+            frozen_head_actor = copy.deepcopy(base_bundle.actor).to(device).eval()
+            frozen_head_actor.requires_grad_(False)
+
         shared_wm_env = TaskWorldModelEnv(
             dynamics=base_bundle.dynamics,
             representation=rep,
@@ -1217,6 +1450,9 @@ def train_ppo_wm_batched3_pure_fp32(
             std_min=cfg.std_min,
             std_max=cfg.std_max,
             v_max=v_max,
+            z_slow_mean=z_slow_mean,
+            z_slow_scale=z_slow_scale,
+            z_slow_dim=dz_s,
         ).to(device)
 
         actor_opt = _PerSeedFusedAdam(
@@ -1253,6 +1489,9 @@ def train_ppo_wm_batched3_pure_fp32(
         buf_is_prot = torch.empty((K, H, N), dtype=torch.float32, device=device)
         # Only store mirrored context [K, H, N, 24] — compute mirror_history/mirror_command inside CUDAGraph!
         buf_mir_ctx = torch.empty((K, H, N, eff_ctx), dtype=torch.float32, device=device) if enable_mirror else None
+        buf_head_anti2 = (
+            torch.empty((K, H, N, action_dim), dtype=torch.float32, device=device) if eff_delta_mirror else None
+        )
 
         z_slow_mir_all = torch.zeros((K * N, base_bundle.history_encoder.output_dim), dtype=torch.float32, device=device)
         z_fast_mir_all = torch.zeros((K * N, base_bundle.fast_encoder.output_dim), dtype=torch.float32, device=device)
@@ -1349,6 +1588,16 @@ def train_ppo_wm_batched3_pure_fp32(
             if st_amp is not None and w._prev_amp_feat is not None:
                 st_amp.copy_(w._prev_amp_feat)
 
+        def _mirror_paired_sensor_noise(w) -> None:
+            if not paired_rollout:
+                return
+            s_clean = w.representation.compute_actor_sensor(
+                w.rep_state, w.sim_ctx, aux_state=w.aux_state, joint_state=w.joint_state, last_action=w.last_actions, noisy=False
+            )
+            noise = (w._latest_sensor - s_clean).view(K, half_N, 2, 72)
+            n_o = noise[:, :, 0, :]
+            w._latest_sensor.copy_(s_clean + torch.stack([n_o, mirror_q1_actor_obs(n_o)], dim=2).reshape(K * N, 72))
+
         def _wm_step_body() -> None:
             _bind_static_to_wm()
             a_clipped = wm_in_act.clamp(-action_bound, action_bound)
@@ -1360,6 +1609,9 @@ def train_ppo_wm_batched3_pure_fp32(
                     shared_wm_env.latent_dynamics(rep_m, act_m, z_slow_mir_all, z_fast_mir_all).float()
                 )
             next_obs_all, total_reward, _, _, _ = shared_wm_env.step(a_clipped)
+            if paired_rollout:
+                _mirror_paired_sensor_noise(shared_wm_env)
+                next_obs_all = shared_wm_env.get_observations()
             hard_term = compute_q1_hard_termination(shared_wm_env.rep_state, shared_wm_env.reward_cfg)
             non_finite = (
                 ~torch.isfinite(shared_wm_env.rep_state).all(dim=-1)
@@ -1383,30 +1635,22 @@ def train_ppo_wm_batched3_pure_fp32(
             parts_zsm, parts_zfm = [], []
             for k in range(K):
                 if paired_rollout:
-                    k_orig_batches: list[dict[str, torch.Tensor]] = []
-                    for lo, hi, sp in slot_ranges:
-                        idx = _sample_spec_indices(sp, hi - lo, seed_gens[k], orig_only=True)
-                        d = _gather_preextracted_start_batch(sp, idx, H_a, enable_mirror=True)
-                        k_orig_batches.append(d)
-                        prot_flag = (d["anchor_w"] >= 0.5).float()
-                        slot_is_prot[k, lo:hi] = prot_flag
-                        slot_is_prot[k, half_N + lo : half_N + hi] = prot_flag
-                    # First half_N = original starts, second half_N = exact left/right mirror twins!
-                    k_all_batches = k_orig_batches + [
-                        _mirror_start_batch(d, enable_mirror) for d in k_orig_batches
-                    ]
-                    for d in k_all_batches:
-                        parts_state.append(d["state"])
-                        parts_pa.append(d["prev_action"])
-                        parts_cmd.append(d["command"])
-                        parts_sw.append(d["sensor_window"])
-                        parts_pm.append(d["pad_mask"])
-                        parts_zs.append(d["z_slow"])
-                        parts_zf.append(d["z_fast"])
-                        parts_ctx.append(d["sim_ctx"])
+                    for p_lo, p_hi, sp in slot_ranges:
+                        idx_o = _sample_spec_indices(sp, p_hi - p_lo, seed_gens[k], orig_only=True)
+                        dp = _gather_pair_batch(sp, idx_o, H_a, enable_mirror=enable_mirror, include_aref=False)
+                        cnt2 = 2 * (p_hi - p_lo)
+                        parts_state.append(dp["state"].reshape(cnt2, -1))
+                        parts_pa.append(dp["prev_action"].reshape(cnt2, -1))
+                        parts_cmd.append(dp["command"].reshape(cnt2, 3))
+                        parts_sw.append(dp["sensor_window"].reshape(cnt2, H_a, 72))
+                        parts_pm.append(dp["pad_mask"].reshape(cnt2, H_a))
+                        parts_zs.append(dp["z_slow"].reshape(cnt2, dz_s))
+                        parts_zf.append(dp["z_fast"].reshape(cnt2, dz_f))
+                        parts_ctx.append(dp["sim_ctx"].reshape(cnt2, eff_ctx))
+                        slot_is_prot[k, 2 * p_lo : 2 * p_hi] = (dp["anchor_w"] >= 0.5).float().reshape(cnt2)
                         if enable_mirror:
-                            parts_zsm.append(d["z_slow_mir"])
-                            parts_zfm.append(d["z_fast_mir"])
+                            parts_zsm.append(dp["z_slow_mir"].reshape(cnt2, dz_s))
+                            parts_zfm.append(dp["z_fast_mir"].reshape(cnt2, dz_f))
                 else:
                     for lo, hi, sp in slot_ranges:
                         idx = _sample_spec_indices(sp, hi - lo, seed_gens[k])
@@ -1442,9 +1686,7 @@ def train_ppo_wm_batched3_pure_fp32(
                 z_fast_mir_all.copy_(torch.cat(parts_zfm, dim=0))
             obs_all = shared_wm_env.reset(td_all)
             if paired_rollout:
-                # Mirror reset sensor noise identically across (orig, mir) twins for exact t=0 bilateral symmetry!
-                ls = shared_wm_env._latest_sensor.view(K, N, 72)
-                ls[:, half_N:, :] = mirror_q1_actor_obs(ls[:, :half_N, :])
+                _mirror_paired_sensor_noise(shared_wm_env)
                 obs_all = shared_wm_env.get_observations()
             _copy_wm_to_static()
             _bind_static_to_wm()
@@ -1487,40 +1729,28 @@ def train_ppo_wm_batched3_pure_fp32(
                     if not bool(d_k.any().item()):
                         continue
                     if paired_rollout:
-                        for lo, hi, sp in slot_ranges:
-                            d_o = d_k[lo:hi]
-                            d_m = d_k[half_N + lo : half_N + hi]
+                        d_kp = d_k.view(half_N, 2)
+                        for p_lo, p_hi, sp in slot_ranges:
+                            d_sub = d_kp[p_lo:p_hi]
+                            d_o, d_m = d_sub[:, 0], d_sub[:, 1]
                             both_rel = torch.nonzero(d_o & d_m, as_tuple=False).squeeze(-1)
                             if int(both_rel.numel()) > 0:
-                                idx = _sample_spec_indices(sp, int(both_rel.numel()), seed_gens[k], orig_only=True)
-                                d_sub_o = _gather_preextracted_start_batch(sp, idx, H_a, enable_mirror=True)
-                                d_sub_m = _mirror_start_batch(d_sub_o, enable_mirror)
-                                loc_o = lo + both_rel
-                                loc_m = half_N + lo + both_rel
-                                pf = (d_sub_o["anchor_w"] >= 0.5).float()
-                                slot_is_prot[k, loc_o] = pf
-                                slot_is_prot[k, loc_m] = pf
-                                id_parts.append(loc_o + k * N)
-                                d_parts.append(d_sub_o)
-                                id_parts.append(loc_m + k * N)
-                                d_parts.append(d_sub_m)
-                            only_o_rel = torch.nonzero(d_o & (~d_m), as_tuple=False).squeeze(-1)
-                            if int(only_o_rel.numel()) > 0:
-                                idx = _sample_spec_indices(sp, int(only_o_rel.numel()), seed_gens[k], orig_only=True)
-                                d_sub_o = _gather_preextracted_start_batch(sp, idx, H_a, enable_mirror=True)
-                                loc_o = lo + only_o_rel
-                                slot_is_prot[k, loc_o] = (d_sub_o["anchor_w"] >= 0.5).float()
-                                id_parts.append(loc_o + k * N)
-                                d_parts.append(d_sub_o)
-                            only_m_rel = torch.nonzero((~d_o) & d_m, as_tuple=False).squeeze(-1)
-                            if int(only_m_rel.numel()) > 0:
-                                idx = _sample_spec_indices(sp, int(only_m_rel.numel()), seed_gens[k], orig_only=True)
-                                d_sub_o = _gather_preextracted_start_batch(sp, idx, H_a, enable_mirror=True)
-                                d_sub_m = _mirror_start_batch(d_sub_o, enable_mirror)
-                                loc_m = half_N + lo + only_m_rel
-                                slot_is_prot[k, loc_m] = (d_sub_o["anchor_w"] >= 0.5).float()
-                                id_parts.append(loc_m + k * N)
-                                d_parts.append(d_sub_m)
+                                idx_o = _sample_spec_indices(sp, int(both_rel.numel()), seed_gens[k], orig_only=True)
+                                dp = _gather_pair_batch(sp, idx_o, H_a, enable_mirror=enable_mirror)
+                                cnt2 = 2 * int(both_rel.numel())
+                                loc_pair = torch.stack([2 * (p_lo + both_rel), 2 * (p_lo + both_rel) + 1], dim=1).reshape(cnt2)
+                                slot_is_prot[k, loc_pair] = (dp["anchor_w"] >= 0.5).float().reshape(cnt2)
+                                id_parts.append(loc_pair + k * N)
+                                d_parts.append({kk: vv.reshape(cnt2, *vv.shape[2:]) for kk, vv in dp.items()})
+                            for mask_1, col in ((d_o & (~d_m), 0), ((~d_o) & d_m, 1)):
+                                rel1 = torch.nonzero(mask_1, as_tuple=False).squeeze(-1)
+                                if int(rel1.numel()) > 0:
+                                    idx_o = _sample_spec_indices(sp, int(rel1.numel()), seed_gens[k], orig_only=True)
+                                    dp = _gather_pair_batch(sp, idx_o, H_a, enable_mirror=enable_mirror)
+                                    loc1 = 2 * (p_lo + rel1) + col
+                                    slot_is_prot[k, loc1] = (dp["anchor_w"][:, col] >= 0.5).float()
+                                    id_parts.append(loc1 + k * N)
+                                    d_parts.append({kk: vv[:, col] for kk, vv in dp.items()})
                     else:
                         loc = torch.nonzero(d_k, as_tuple=False).squeeze(-1)
                         for lo, hi, sp in slot_ranges:
@@ -1573,6 +1803,8 @@ def train_ppo_wm_batched3_pure_fp32(
                     w._latest_sensor[ids] = w.representation.compute_actor_sensor(
                         rep_new, ctx_new, aux_state=aux_new, joint_state=joint_new, last_action=last_act_new, noisy=True
                     )
+                    if paired_rollout:
+                        _mirror_paired_sensor_noise(w)
                     next_obs_all = w.get_observations()
                     wm_out_hist.copy_(next_obs_all["history"])
                     wm_out_cmd.copy_(next_obs_all["command"])
@@ -1598,27 +1830,30 @@ def train_ppo_wm_batched3_pure_fp32(
                 kh, kc, kctx, kref, kw = [], [], [], [], []
                 for lo, hi, sp in anc_ranges:
                     cnt = hi - lo
-                    has_mir_pre = hasattr(sp.pool, "_pre_z_slow_mir") and hasattr(sp.pool, "_pre_z_fast_mir")
-                    if has_mir_pre and cnt >= 2 and cnt % 2 == 0:
+                    can_pair = _is_mir2x_pool(sp.pool) or (
+                        hasattr(sp.pool, "_pre_z_slow_mir") and hasattr(sp.pool, "_pre_z_fast_mir")
+                    )
+                    if can_pair and cnt >= 2 and cnt % 2 == 0:
                         half = cnt // 2
-                        idx = _sample_spec_indices(sp, half, anc_gens[k], orig_only=True)
-                        d = _gather_preextracted_start_batch(sp, idx, H_a, enable_mirror=True)
-                        b = sp.bb[idx]  # type: ignore[index]
-                        t = sp.tt[idx]  # type: ignore[index]
-                        a_ref_o = sp.pool._static_aref[b, t].to(device)  # type: ignore[attr-defined]
-                        # Stack as adjacent `(orig, mir)` pairs `[half, 2, ...]` so pair-level shuffle
-                        # keeps EVERY minibatch slice bilaterally balanced with zero unilateral anchor drift!
-                        sw_p = torch.stack([d["sensor_window"], mirror_q1_actor_obs(d["sensor_window"])], dim=1)
-                        cmd_p = torch.stack([d["command"], mirror_q1_command(d["command"])], dim=1)
-                        ctx_m = torch.cat([d["z_slow_mir"], d["z_fast_mir"]], dim=-1)
-                        ctx_p = torch.stack([d["sim_ctx"], ctx_m], dim=1)
-                        ref_p = torch.stack([a_ref_o, mirror_q1_dof(a_ref_o)], dim=1)
-                        w_p = torch.stack([d["anchor_w"], d["anchor_w"]], dim=1)
-                        kh.append(sw_p)
-                        kc.append(cmd_p)
-                        kctx.append(ctx_p)
-                        kref.append(ref_p)
-                        kw.append(w_p)
+                        idx_o = _sample_spec_indices(sp, half, anc_gens[k], orig_only=True)
+                        dp = _gather_pair_batch(sp, idx_o, H_a, enable_mirror=False, include_aref=True)
+                        kh.append(dp["sensor_window"])
+                        kc.append(dp["command"])
+                        kctx.append(dp["sim_ctx"])
+                        a_ref_p = dp["a_ref"]
+                        ds_beta = float(getattr(sp, "dual_stake_beta", 0.0))
+                        if ds_beta > 0.0 and frozen_head_actor is not None:
+                            sw_f = dp["sensor_window"].reshape(2 * half, H_a, 72)
+                            cmd_f = dp["command"].reshape(2 * half, 3)
+                            ctx_f = dp["sim_ctx"].reshape(2 * half, eff_ctx)
+                            a_head_p = (
+                                frozen_head_actor({"history": sw_f, "command": cmd_f, "context": ctx_f})
+                                .float()
+                                .view(half, 2, action_dim)
+                            )
+                            a_ref_p = compute_dual_stake_equivariant_anchor(a_head_p, a_ref_p, beta=ds_beta)
+                        kref.append(a_ref_p)
+                        kw.append(dp["anchor_w"])
                     else:
                         idx = _sample_spec_indices(sp, cnt, anc_gens[k])
                         d = _gather_preextracted_start_batch(sp, idx, H_a, enable_mirror=False)
@@ -1657,12 +1892,27 @@ def train_ppo_wm_batched3_pure_fp32(
                 else:
                     mir_ctx_t = None
                     val = batched_ac.critic_value(cri_obs).squeeze(-1)  # [K, N]
-                # Strictly per-seed independent Gaussian noise; mirrored across (orig, mir) rollout twin pairs!
+
+                if eff_delta_mirror and frozen_head_actor is not None and buf_head_anti2 is not None and mir_ctx_t is not None:
+                    # Frozen head_actor antisymmetric residual `mu_0(x) - M(mu_0(M(x)))` computed ONCE per step
+                    hf = h_obs.reshape(K * N, H_a, 72)
+                    cf = c_obs.reshape(K * N, 3)
+                    xf = ctx_obs.reshape(K * N, eff_ctx)
+                    hm = mirror_q1_actor_obs(hf)
+                    cm = mirror_q1_command(cf)
+                    xm = mir_ctx_t.reshape(K * N, eff_ctx)
+                    h_both = frozen_head_actor(
+                        {"history": torch.cat([hf, hm], dim=0), "command": torch.cat([cf, cm], dim=0), "context": torch.cat([xf, xm], dim=0)}
+                    ).float()
+                    head_anti2 = (h_both[: K * N] - mirror_q1_dof(h_both[K * N :])).view(K, N, action_dim)
+                    buf_head_anti2[:, t].copy_(head_anti2)
+
+                # Strictly per-seed independent Gaussian noise; antithetic across interleaved `(2p, 2p+1)` pairs!
                 if paired_rollout:
                     eps_list = []
                     for k in range(K):
                         eps_h = torch.randn((half_N, action_dim), generator=seed_gens[k], device=device)
-                        eps_list.append(torch.cat([eps_h, mirror_q1_dof(eps_h)], dim=0))
+                        eps_list.append(torch.stack([eps_h, mirror_q1_dof(eps_h)], dim=1).reshape(N, action_dim))
                     eps = torch.stack(eps_list, dim=0)
                 else:
                     eps = torch.stack(
@@ -1734,6 +1984,9 @@ def train_ppo_wm_batched3_pure_fp32(
         mb_adv = torch.empty((K, mb_sz), dtype=torch.float32, device=device)
         mb_prot = torch.empty((K, mb_sz), dtype=torch.float32, device=device)
         mb_mir_ctx = torch.empty((K, mb_sz, eff_ctx), dtype=torch.float32, device=device) if enable_mirror else None
+        mb_head_anti2 = (
+            torch.empty((K, mb_sz, action_dim), dtype=torch.float32, device=device) if eff_delta_mirror else None
+        )
 
         mb_anc_h = torch.empty((K, anc_mb_sz, H_a, 72), dtype=torch.float32, device=device) if anc_mb_sz > 0 else None
         mb_anc_c = torch.empty((K, anc_mb_sz, 3), dtype=torch.float32, device=device) if anc_mb_sz > 0 else None
@@ -1744,6 +1997,8 @@ def train_ppo_wm_batched3_pure_fp32(
         # Per-seed GPU telemetry accumulators (zero host syncs inside epoch loop!)
         acc_kl = torch.zeros((K,), dtype=torch.float32, device=device)
         acc_kl_eff = torch.zeros((K,), dtype=torch.float32, device=device)
+        acc_kl_prot = torch.zeros((K,), dtype=torch.float32, device=device)
+        acc_kl_act = torch.zeros((K,), dtype=torch.float32, device=device)
         acc_anc = torch.zeros((K,), dtype=torch.float32, device=device)
         acc_mir = torch.zeros((K,), dtype=torch.float32, device=device)
 
@@ -1752,8 +2007,12 @@ def train_ppo_wm_batched3_pure_fp32(
         ent_coef = float(cfg.entropy_coef)
         mir_w = float(cfg.mirror_loss_weight)
         desired_kl = float(cfg.desired_kl) if cfg.desired_kl is not None else 0.0
+        desired_kl_prot = float(getattr(cfg, "desired_kl_prot", desired_kl if desired_kl > 0.0 else 0.008))
+        desired_kl_act = float(getattr(cfg, "desired_kl_act", 0.018))
         adaptive_kl = bool(cfg.desired_kl is not None and cfg.schedule == "adaptive")
-        use_max_sub = str(cfg.kl_mode) == "max_sub"
+        kl_mode_str = str(cfg.kl_mode)
+        use_decoupled_kl = kl_mode_str == "decoupled"
+        use_max_sub = kl_mode_str == "max_sub"
         log_2pi_half = 0.5 * math.log(2.0 * math.pi)
         ent_const = 0.5 + 0.5 * math.log(2.0 * math.pi)
 
@@ -1806,25 +2065,37 @@ def train_ppo_wm_batched3_pure_fp32(
                 kl_all_k = kl_per_tr.mean()
                 prot_k = mb_prot[k]
                 prot_cnt = prot_k.sum()
-                act_m = 1.0 - prot_k
-                act_cnt = act_m.sum()
-                kl_prot_k = torch.where(prot_cnt > 0.5, (kl_per_tr * prot_k).sum() / prot_cnt.clamp_min(1.0), kl_all_k)
-                kl_act_k = torch.where(act_cnt > 0.5, (kl_per_tr * act_m).sum() / act_cnt.clamp_min(1.0), kl_all_k)
-                kl_eff_k = torch.maximum(kl_prot_k, kl_act_k) if use_max_sub else kl_all_k
+                active_env_mask = 1.0 - prot_k
+                act_cnt = active_env_mask.sum()
+                has_prot_k = prot_cnt > 0.5
+                has_act_k = act_cnt > 0.5
+                kl_prot_k = torch.where(
+                    has_prot_k,
+                    (kl_per_tr * prot_k).sum() / prot_cnt.clamp_min(1.0),
+                    torch.zeros_like(kl_all_k),
+                )
+                kl_act_k = torch.where(
+                    has_act_k,
+                    (kl_per_tr * active_env_mask).sum() / act_cnt.clamp_min(1.0),
+                    torch.zeros_like(kl_all_k),
+                )
+                if use_decoupled_kl:
+                    eff_ratio_k = torch.maximum(
+                        kl_prot_k / max(desired_kl_prot, 1e-8),
+                        kl_act_k / max(desired_kl_act, 1e-8),
+                    )
+                    kl_eff_k = eff_ratio_k * desired_kl_prot
+                elif use_max_sub:
+                    kl_eff_k = torch.maximum(
+                        torch.where(has_prot_k, kl_prot_k, kl_all_k),
+                        torch.where(has_act_k, kl_act_k, kl_all_k),
+                    )
+                else:
+                    kl_eff_k = kl_all_k
                 acc_kl[k].add_(kl_all_k)
                 acc_kl_eff[k].add_(kl_eff_k)
-                if adaptive_kl:
-                    cur_lr = actor_opt.lr_tensors[k]
-                    lr_down = (cur_lr / 1.5).clamp(min=actor_lr_floor)
-                    lr_up = (cur_lr * 1.5).clamp(max=actor_lr_cap)
-                    lr_stay = cur_lr.clamp(max=actor_lr_cap)
-                    new_lr = torch.where(
-                        kl_eff_k > desired_kl * 2.0,
-                        lr_down,
-                        torch.where((kl_eff_k < desired_kl * 0.5) & (kl_eff_k > 0.0), lr_up, lr_stay),
-                    )
-                    actor_opt.lr_tensors[k].copy_(new_lr)
-                    critic_opt.lr_tensors[k].copy_((new_lr * critic_lr_ratio).clamp(max=critic_lr_cap))
+                acc_kl_prot[k].add_(kl_prot_k)
+                acc_kl_act[k].add_(kl_act_k)
 
             ratio = torch.exp(lp - mb_old_lp[k])
             surr = -mb_adv[k] * ratio
@@ -1858,7 +2129,12 @@ def train_ppo_wm_batched3_pure_fp32(
                 acc_anc[k].add_((per_s_mse * mb_anc_w[k]).sum().detach() / mb_anc_w[k].sum().clamp_min(1e-6))
 
             if has_mir and mu_mir is not None:
-                mir_mse_k = (mu - mirror_q1_dof(mu_mir)).pow(2).mean()
+                cur_anti2 = mu - mirror_q1_dof(mu_mir)
+                if eff_delta_mirror and mb_head_anti2 is not None:
+                    # Equivariant-Delta Mirror Loss: enforces symmetric adaptation without fighting raw a_ref
+                    mir_mse_k = (cur_anti2 - mb_head_anti2[k]).pow(2).mean()
+                else:
+                    mir_mse_k = cur_anti2.pow(2).mean()
                 loss_k = loss_k + mir_w * mir_mse_k
                 acc_mir[k].add_(torch.sqrt(mir_mse_k.detach().clamp_min(0.0)))
 
@@ -1901,16 +2177,12 @@ def train_ppo_wm_batched3_pure_fp32(
         @torch.no_grad()
         def _make_perm_k() -> torch.Tensor:
             if paired_rollout and (mb_sz % 2 == 0):
-                # Pair-level shuffle keeps EVERY minibatch slice bilaterally balanced with exact (orig, mir) twins!
+                # Pair-level shuffle on interleaved `(2p, 2p+1)` layout keeps EVERY minibatch slice balanced!
                 n_pairs_tot = H * half_N
                 out_p = []
                 for k in range(K):
                     pp = torch.randperm(n_pairs_tot, generator=perm_gens[k], device=device)
-                    t_idx = torch.div(pp, half_N, rounding_mode="floor")
-                    p_idx = pp - t_idx * half_N
-                    i_orig = t_idx * N + p_idx
-                    i_mir = i_orig + half_N
-                    out_p.append(torch.stack([i_orig, i_mir], dim=1).reshape(n_total))
+                    out_p.append(torch.stack([2 * pp, 2 * pp + 1], dim=1).reshape(n_total))
                 return torch.stack(out_p, dim=0)
             return torch.stack(
                 [torch.randperm(n_total, generator=perm_gens[k], device=device) for k in range(K)],
@@ -1934,6 +2206,8 @@ def train_ppo_wm_batched3_pure_fp32(
             mb_prot.copy_(buf_is_prot.view(K, n_total)[k_arange, idx])
             if enable_mirror and mb_mir_ctx is not None and buf_mir_ctx is not None:
                 mb_mir_ctx.copy_(buf_mir_ctx.view(K, n_total, eff_ctx)[k_arange, idx])
+            if eff_delta_mirror and mb_head_anti2 is not None and buf_head_anti2 is not None:
+                mb_head_anti2.copy_(buf_head_anti2.view(K, n_total, action_dim)[k_arange, idx])
             if anc_tup is not None and mb_anc_h is not None:
                 ah, ac, actx, aref, aw = anc_tup
                 lo_a = (mb_i % n_mb) * anc_mb_sz
@@ -1989,7 +2263,7 @@ def train_ppo_wm_batched3_pure_fp32(
             imagined_transitions += N * H
 
             t_u0 = time.perf_counter()
-            acc_kl.zero_(); acc_kl_eff.zero_(); acc_anc.zero_(); acc_mir.zero_()
+            acc_kl.zero_(); acc_kl_eff.zero_(); acc_kl_prot.zero_(); acc_kl_act.zero_(); acc_anc.zero_(); acc_mir.zero_()
             if can_ppo_graph and ppo_graph is None:
                 # Warmup 2 minibatches on side stream, capture on 3rd, replay remaining
                 s_cap = torch.cuda.Stream(device=device)
@@ -2029,6 +2303,34 @@ def train_ppo_wm_batched3_pure_fp32(
                         _mb_update_body()
                         mb_counter += 1
 
+            # Strictly ONCE-per-iteration adaptive LR step (max 1.5x per iter; zero mini-batch multi-slashing!)
+            with torch.no_grad():
+                kl_p_m = acc_kl_prot / num_updates
+                kl_a_m = acc_kl_act / num_updates
+                kl_eff_m = acc_kl_eff / num_updates
+                if use_decoupled_kl:
+                    eff_ratio_m = torch.maximum(
+                        kl_p_m / max(desired_kl_prot, 1e-8),
+                        kl_a_m / max(desired_kl_act, 1e-8),
+                    )
+                    ratio_down_thresh = 1.5
+                else:
+                    eff_ratio_m = kl_eff_m / max(desired_kl, 1e-8)
+                    ratio_down_thresh = 2.0
+                if adaptive_kl:
+                    for k in range(K):
+                        cur_lr = actor_opt.lr_tensors[k]
+                        lr_down = (cur_lr / 1.5).clamp(min=actor_lr_floor)
+                        lr_up = (cur_lr * 1.5).clamp(max=actor_lr_cap)
+                        lr_stay = cur_lr.clamp(max=actor_lr_cap)
+                        new_lr = torch.where(
+                            eff_ratio_m[k] > ratio_down_thresh,
+                            lr_down,
+                            torch.where((eff_ratio_m[k] < 0.5) & (eff_ratio_m[k] > 0.0), lr_up, lr_stay),
+                        )
+                        actor_opt.lr_tensors[k].copy_(new_lr)
+                        critic_opt.lr_tensors[k].copy_((new_lr * critic_lr_ratio).clamp(max=critic_lr_cap))
+
             if is_cuda:
                 torch.cuda.synchronize(device)
             update_wall_s += time.perf_counter() - t_u0
@@ -2038,7 +2340,10 @@ def train_ppo_wm_batched3_pure_fp32(
                 train_wall_now = time.perf_counter() - t_train0
                 peak_mb = torch.cuda.max_memory_allocated(device) / (1024.0 ** 2) if is_cuda else 0.0
                 kl_v = (acc_kl / num_updates).cpu().tolist()
-                kle_v = (acc_kl_eff / num_updates).cpu().tolist()
+                kle_v = kl_eff_m.cpu().tolist()
+                klp_v = kl_p_m.cpu().tolist()
+                kla_v = kl_a_m.cpu().tolist()
+                klr_v = eff_ratio_m.cpu().tolist()
                 anc_v = (acc_anc / num_updates).cpu().tolist()
                 mir_v = (acc_mir / num_updates).cpu().tolist()
                 lr_v = actor_opt.lr.cpu().tolist()
@@ -2056,6 +2361,9 @@ def train_ppo_wm_batched3_pure_fp32(
                             "img_return_new": round(float(rn_v[k]), 4),
                             "kl": round(float(kl_v[k]), 5),
                             "kl_eff": round(float(kle_v[k]), 5),
+                            "kl_prot": round(float(klp_v[k]), 5),
+                            "kl_act": round(float(kla_v[k]), 5),
+                            "kl_eff_ratio": round(float(klr_v[k]), 4),
                             "anchor_mse": round(float(anc_v[k]), 5),
                             "mirror_rmse": round(float(mir_v[k]), 5),
                             "actor_lr": round(float(lr_v[k]), 6),
@@ -2077,6 +2385,9 @@ def train_ppo_wm_batched3_pure_fp32(
                             "std_mean": round(float(std_v[k]), 4),
                             "kl": round(float(kl_v[k]), 5),
                             "kl_eff": round(float(kle_v[k]), 5),
+                            "kl_prot": round(float(klp_v[k]), 5),
+                            "kl_act": round(float(kla_v[k]), 5),
+                            "kl_eff_ratio": round(float(klr_v[k]), 4),
                             "actor_lr": round(float(lr_v[k]), 6),
                             "anchor_mse": round(float(anc_v[k]), 5),
                             "mirror_rmse": round(float(mir_v[k]), 5),
@@ -2098,6 +2409,8 @@ def train_ppo_wm_batched3_pure_fp32(
             "compile_warmup_s": 0.0,
             "cudagraph_used": bool(ppo_graph is not None),
             "paired_rollout_enabled": bool(paired_rollout),
+            "delta_mirror_enabled": bool(eff_delta_mirror),
+            "z_slow_precond_enabled": bool(batched_ac.use_z_precond),
             "equivariant_wm_step_enabled": bool(use_equiv_wm_step),
             "equivariant_critic_enabled": bool(enable_mirror),
             "symmetric_log_std_enabled": True,
@@ -2109,6 +2422,7 @@ def train_ppo_wm_batched3_pure_fp32(
                     "train_wall_s": round(total_wall, 3),
                     "peak_vram_mb": round(peak_mb, 1),
                     "final_log": per_seed_logs[k][-1] if per_seed_logs[k] else {},
+                    "logs": per_seed_logs[k],
                     "saved_callbacks": saved_callbacks[k],
                 }
                 for k in range(K)
